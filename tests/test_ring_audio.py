@@ -114,6 +114,41 @@ class TestRingAudio(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(body == RELEASE for body, _ in self.conn.commands), 1)
         self.assertEqual(self.audio.state, "closed")
 
+    async def test_diagnostic_metadata_is_bounded_and_cleanup_continues(self):
+        self.audio.probe_only = True
+        await self.audio.answer("test-ring")
+        original = list(self.audio.diagnostic)
+        stages = {event["stage"] for event in original}
+        self.assertTrue({"answer_started", "rx_control", "wait_begin", "wait_result"} <= stages)
+        self.assertEqual([event["ms"] for event in original], sorted(event["ms"] for event in original))
+        allowed = {
+            "ms",
+            "stage",
+            "op",
+            "locked",
+            "sequence",
+            "expected_ack",
+            "flags",
+            "seq",
+            "ack",
+            "phase",
+            "received",
+            "ended",
+        }
+        self.assertTrue(all(set(event) <= allowed for event in original))
+        self.assertTrue(all(not isinstance(value, bytes) for event in original for value in event.values()))
+
+        for _ in range(100):
+            self.audio._diag("test")
+        self.assertEqual(len(self.audio.diagnostic), 64)
+        self.assertEqual(self.audio.diagnostic[: len(original)], original)
+
+        await self.audio.hangup("test-ring")
+        self.assertEqual(self.audio.state, "closed")
+        self.assertTrue(self.audio.ended.is_set())
+        self.assertEqual(sum(body == RELEASE for body, _ in self.conn.commands), 1)
+        self.assertEqual(len(self.audio.diagnostic), 64)
+
     async def test_peer_release_stops_media_without_local_release(self):
         await self.audio.answer("test-ring")
         self.audio.observe(self.conn.packet(RELEASE, flags=0x60))

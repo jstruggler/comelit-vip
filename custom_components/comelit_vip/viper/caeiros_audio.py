@@ -103,19 +103,22 @@ class RingAudio:
     def _diag(self, stage, **metadata):
         # Bounded metadata only. Never include a packet body, address or exception text.
         if len(self.diagnostic) < 64:
-            self.diagnostic.append({
-                "ms": round((time.monotonic() - self._diagnostic_started) * 1000),
-                "stage": stage,
-                **metadata,
-            })
+            self.diagnostic.append(
+                {
+                    "ms": round((time.monotonic() - self._diagnostic_started) * 1000),
+                    "stage": stage,
+                    **metadata,
+                }
+            )
 
     def _live(self) -> bool:
         return self.state != "closed" and self.alive() and not self.conn.failed
 
     def _check(self, key: str) -> None:
         if key != self.ring_key or not self._live():
-            self._diag("check_not_live", key_matches=key == self.ring_key,
-                       state=self.state, connection_failed=self.conn.failed)
+            self._diag(
+                "check_not_live", key_matches=key == self.ring_key, state=self.state, connection_failed=self.conn.failed
+            )
             raise ViperError("ring changed or no longer active")
         if asyncio.get_running_loop().time() >= self.deadline:
             self._diag("check_deadline")
@@ -129,8 +132,7 @@ class RingAudio:
             self._check(self.ring_key)
             if body == ANSWER and self.state == "answering":
                 self.answer_ack = (self.conn.sequence + 1) & 0xFF
-            self._diag("send_begin", op=op, sequence=self.conn.sequence,
-                       expected_ack=self.answer_ack)
+            self._diag("send_begin", op=op, sequence=self.conn.sequence, expected_ack=self.answer_ack)
             try:
                 await asyncio.wait_for(self.conn.send(body, flags), 2)
             except BaseException as exc:
@@ -141,9 +143,14 @@ class RingAudio:
     def observe(self, packet) -> None:
         """Track the peer confirmation, media handle and release."""
         if self.state == "answering":
-            self._diag("rx_control", op=packet.opcode, flags=packet.flags,
-                       seq=packet.sequence, ack=packet.acknowledgement,
-                       expected_ack=self.answer_ack)
+            self._diag(
+                "rx_control",
+                op=packet.opcode,
+                flags=packet.flags,
+                seq=packet.sequence,
+                ack=packet.acknowledgement,
+                expected_ack=self.answer_ack,
+            )
         if packet.opcode == OP_RELEASE or packet.is_fin:
             self.peer_ended = True
             self.invalidate("peer_release")
@@ -167,8 +174,7 @@ class RingAudio:
         ended = asyncio.create_task(self.ended.wait())
         try:
             done, _ = await asyncio.wait((waiter, ended), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
-            self._diag("wait_result", phase=phase, received=waiter in done,
-                       ended=ended in done)
+            self._diag("wait_result", phase=phase, received=waiter in done, ended=ended in done)
             if waiter not in done or ended in done:
                 raise ViperError("audio negotiation not confirmed")
             self._check(self.ring_key)
