@@ -13,7 +13,7 @@ from custom_components.comelit_vip.viper.caeiros_audio import (
     audio_offer,
     rtp_frame,
 )
-from custom_components.comelit_vip.viper.ctp import FLAG_DATA, CtpPacket
+from custom_components.comelit_vip.viper.ctp import FLAG_ACK, FLAG_DATA, CtpPacket
 from custom_components.comelit_vip.viper.errors import ViperError
 from custom_components.comelit_vip.viper.rtp import parse_rtp_packet
 
@@ -134,6 +134,8 @@ class TestRingAudio(unittest.IsolatedAsyncioTestCase):
             "phase",
             "received",
             "ended",
+            "medium",
+            "transport",
         }
         self.assertTrue(all(set(event) <= allowed for event in original))
         self.assertTrue(all(not isinstance(value, bytes) for event in original for value in event.values()))
@@ -163,3 +165,124 @@ class TestRingAudio(unittest.IsolatedAsyncioTestCase):
         await self.audio.hangup("test-ring")
         self.assertFalse(any(body == RELEASE for body, _ in self.conn.commands))
         self.assertFalse(self.audio.push_mic("test-ring", b"x" * FRAME))
+
+
+class MediaProbeConnection(FakeConnection):
+    """Simulate a peer that only acknowledges transport, not call ownership."""
+
+    def __init__(self, *, answer_ack_offset=0, peer_handle=14, peer_ack_offset=0, offer_ack=True, late_answer=False):
+        super().__init__()
+        self.answer_ack_offset = answer_ack_offset
+        self.peer_handle = peer_handle
+        self.peer_ack_offset = peer_ack_offset
+        self.offer_ack = offer_ack
+        self.late_answer = late_answer
+        self.allowed = True
+        self.revoke_on_answer = False
+        self.revoke_on_offer = False
+        self.audio.probe_only = True
+        self.audio.probe_policy = lambda: self.allowed
+
+        real_wait = self.audio._wait
+
+        async def shorter_wait(event, seconds, *, allow_timeout=False):
+            return await real_wait(event, min(seconds, 0.02), allow_timeout=allow_timeout)
+
+        self.audio._wait = shorter_wait
+
+    async def send(self, body, flags):
+        self.commands.append((body, flags))
+        self.sequence = (self.sequence + 1) & 255
+        if body == ANSWER:
+            if self.answer_ack_offset is not None:
+                self.audio.observe(self.packet(b"", (self.sequence + self.answer_ack_offset) & 255, FLAG_ACK))
+            if self.revoke_on_answer:
+                self.allowed = False
+        elif body == audio_offer(13):
+            if self.offer_ack:
+                self.audio.observe(self.packet(b"", self.sequence, FLAG_ACK))
+            if self.late_answer:
+                self.audio.observe(self.packet(ANSWER, self.sequence))
+            if self.peer_handle is not None:
+                self.audio.observe(self.packet(audio_offer(self.peer_handle), (self.sequence + self.peer_ack_offset) & 255))
+            if self.revoke_on_offer:
+                self.allowed = False
+
+
+class TestMediaProbe(unittest.IsolatedAsyncioTestCase):
+    async def cleanup_audio(self, audio):
+        audio.invalidate("test_cleanup")
+        if audio.tx_task is not None:
+            await asyncio.gather(audio.tx_task, return_exceptions=True)
+
+    def connection(self, **kwargs):
+        conn = MediaProbeConnection(**kwargs)
+        self.addAsyncCleanup(self.cleanup_audio, conn.audio)
+        return conn
+
+    def assert_closed_unowned(self, conn, reason, bodies):
+        audio = conn.audio
+        self.assertEqual(audio.reason, reason)
+        self.assertEqual(audio.state, "closed")
+        self.assertTrue(audio.ended.is_set())
+        self.assertFalse(audio.owner)
+        self.assertFalse(audio.confirmed.is_set())
+        self.assertIsNone(audio.tx_handle)
+        self.assertIsNone(audio.tx_task)
+        self.assertFalse(audio.push_mic("test-ring", b"x" * FRAME))
+        self.assertEqual([body for body, _ in conn.commands], bodies)
+        self.assertEqual(conn.media, [])
+
+    async def test_matching_ack_allows_one_offer_without_claiming_call(self):
+        conn = self.connection(late_answer=True)
+        await conn.audio.answer("test-ring")
+        self.assertTrue(conn.audio.answer_transport_acked.is_set())
+        self.assertTrue(conn.audio.probe_offer_acked.is_set())
+        self.assertTrue(conn.audio.probe_peer_ready.is_set())
+        self.assert_closed_unowned(conn, "media_probe_peer_handle", [ANSWER, audio_offer(13)])
+        await conn.audio.hangup("test-ring")
+        with self.assertRaises(ViperError):
+            await conn.audio.answer("test-ring")
+        self.assertEqual([body for body, _ in conn.commands], [ANSWER, audio_offer(13)])
+
+    async def test_only_matching_transport_ack_authorizes_offer(self):
+        for offset in (None, 1):
+            with self.subTest(offset=offset):
+                conn = self.connection(answer_ack_offset=offset)
+                with self.assertRaises(ViperError):
+                    await conn.audio.answer("test-ring")
+                self.assert_closed_unowned(conn, "negotiation_failed", [ANSWER])
+
+    async def test_fallback_requires_explicit_probe_policy(self):
+        conn = self.connection()
+        conn.audio.probe_policy = None
+        with self.assertRaises(ViperError):
+            await conn.audio.answer("test-ring")
+        self.assert_closed_unowned(conn, "negotiation_failed", [ANSWER])
+
+    async def test_policy_revocation_blocks_or_ends_offer(self):
+        conn = self.connection()
+        conn.revoke_on_answer = True
+        with self.assertRaises(ViperError):
+            await conn.audio.answer("test-ring")
+        self.assert_closed_unowned(conn, "negotiation_failed", [ANSWER])
+
+        conn = self.connection()
+        conn.revoke_on_offer = True
+        with self.assertRaises(ViperError):
+            await conn.audio.answer("test-ring")
+        self.assert_closed_unowned(conn, "negotiation_failed", [ANSWER, audio_offer(13)])
+
+    async def test_stale_ack_or_control_channel_cannot_mark_peer_ready(self):
+        for handle, offset in ((None, 0), (12, 0), (14, 1)):
+            with self.subTest(handle=handle, offset=offset):
+                conn = self.connection(peer_handle=handle, peer_ack_offset=offset)
+                await conn.audio.answer("test-ring")
+                self.assertFalse(conn.audio.probe_peer_ready.is_set())
+                self.assert_closed_unowned(conn, "media_probe_ack_only", [ANSWER, audio_offer(13)])
+
+    async def test_no_offer_ack_or_peer_handle_ends_without_release(self):
+        conn = self.connection(peer_handle=None, offer_ack=False)
+        await conn.audio.answer("test-ring")
+        self.assertFalse(conn.audio.probe_offer_acked.is_set())
+        self.assert_closed_unowned(conn, "media_probe_no_ack", [ANSWER, audio_offer(13)])

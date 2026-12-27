@@ -929,7 +929,8 @@ class ViperSession:
                 return
 
             audio = conn.caeiros_audio
-            if audio is not None and audio.state in ("answering", "active") and packet.payload_type in (0, 8):
+            # Never pass PCMA/PCMU to the video assembler, even after a diagnostic.
+            if audio is not None and packet.payload_type in (0, 8):
                 audio.receive(packet)
                 return
             if feed is not None:

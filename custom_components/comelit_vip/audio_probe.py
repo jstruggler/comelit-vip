@@ -52,6 +52,10 @@ def snapshot(audio):
         "rx_pcma_packets": audio.rx_packets,
         "tx_silence_packets": audio.tx_packets,
         "reason": audio.reason,
+        "answer_transport_ack": audio.answer_transport_acked.is_set(),
+        "answer_peer_handle": audio.answer_peer_handle,
+        "media_offer_transport_ack": audio.probe_offer_acked.is_set(),
+        "media_probe_peer_handle": audio.probe_peer_ready.is_set(),
         "diagnostic": list(audio.diagnostic),
     }
 
@@ -184,6 +188,7 @@ class Probe:
 
             audio._diag("probe_authorized")
             audio.probe_only = True
+            audio.probe_policy = lambda: self.eligible() is audio
 
             audio.deadline = min(audio.deadline, asyncio.get_running_loop().time() + 15)
 

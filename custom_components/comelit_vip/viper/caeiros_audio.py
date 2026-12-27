@@ -14,7 +14,7 @@ import struct
 import time
 from collections.abc import Awaitable, Callable
 
-from .ctp import FLAG_DATA, OP_RELEASE, OP_SETUP_ACK, encode_logaddr
+from .ctp import FLAG_ACK, FLAG_DATA, OP_RELEASE, OP_SETUP_ACK, encode_logaddr
 from .errors import ViperError
 from .rtp import RtpPacket
 
@@ -82,6 +82,12 @@ class RingAudio:
         self.owner = False
         self.answer_attempted = False
         self.answer_ack: int | None = None
+        self.answer_transport_acked = asyncio.Event()
+        self.answer_peer_handle = False
+        self.probe_offer_ack: int | None = None
+        self.probe_offer_acked = asyncio.Event()
+        self.probe_peer_ready = asyncio.Event()
+        self.probe_policy = None
         self.tx_handle: int | None = None
         self.confirmed = asyncio.Event()
         self.tx_ready = asyncio.Event()
@@ -123,6 +129,9 @@ class RingAudio:
         if asyncio.get_running_loop().time() >= self.deadline:
             self._diag("check_deadline")
             raise ViperError("audio deadline expired")
+        if self.probe_only and self.probe_policy is not None and not self.probe_policy():
+            self._diag("check_policy_changed")
+            raise ViperError("audio probe no longer authorized")
 
     async def _control(self, body: bytes, flags: int = FLAG_DATA) -> None:
         op = int.from_bytes(body[:2], "big")
@@ -132,6 +141,9 @@ class RingAudio:
             self._check(self.ring_key)
             if body == ANSWER and self.state == "answering":
                 self.answer_ack = (self.conn.sequence + 1) & 0xFF
+            if self.state == "media_probe" and body == audio_offer(self.rx_handle):
+                self.probe_offer_ack = (self.conn.sequence + 1) & 0xFF
+                self._diag("media_offer_expected_ack", ack=self.probe_offer_ack)
             self._diag("send_begin", op=op, sequence=self.conn.sequence, expected_ack=self.answer_ack)
             try:
                 await asyncio.wait_for(self.conn.send(body, flags), 2)
@@ -142,21 +154,45 @@ class RingAudio:
 
     def observe(self, packet) -> None:
         """Track the peer confirmation, media handle and release."""
-        if self.state == "answering":
+        if self.state in ("answering", "media_probe"):
             self._diag(
                 "rx_control",
                 op=packet.opcode,
                 flags=packet.flags,
                 seq=packet.sequence,
                 ack=packet.acknowledgement,
-                expected_ack=self.answer_ack,
+                expected_ack=self.probe_offer_ack if self.state == "media_probe" else self.answer_ack,
             )
+            if packet.opcode in (MEDIA_REQUEST, 0x0012) and len(packet.body) >= 4:
+                self._diag("rx_media_metadata", op=packet.opcode, medium=packet.body[2], transport=packet.body[3])
         if packet.opcode == OP_RELEASE or packet.is_fin:
             self.peer_ended = True
             self.invalidate("peer_release")
             return
-        if self.state not in ("answering", "active") or not self._live():
+        if self.state not in ("answering", "active", "media_probe") or not self._live():
             return
+        bare_ack = packet.flags == FLAG_ACK and not packet.body
+        handle = peer_audio_handle(packet.body)
+        valid_handle = (
+            handle and handle not in self.forbidden_handles and handle != getattr(self.conn.session, "_ctpp_handle", None)
+        )
+        if self.state == "media_probe":
+            # Never promote ownership during this diagnostic, even on a late answer.
+            if self.probe_offer_ack is not None and packet.acknowledgement == self.probe_offer_ack:
+                if bare_ack:
+                    self.probe_offer_acked.set()
+                    self._diag("media_offer_transport_ack")
+                if valid_handle and packet.flags == FLAG_DATA:
+                    self.probe_peer_ready.set()
+                    self._diag("media_probe_peer_handle")
+            return
+        if self.state == "answering" and self.answer_ack is not None and packet.acknowledgement == self.answer_ack:
+            if bare_ack:
+                self.answer_transport_acked.set()
+                self._diag("answer_transport_ack")
+            if valid_handle and packet.flags == FLAG_DATA:
+                self.answer_peer_handle = True
+                self._diag("answer_peer_handle")
         if packet.opcode == OP_SETUP_ACK and self.answer_ack is not None and packet.acknowledgement == self.answer_ack:
             self.owner = True
             self.confirmed.set()
@@ -167,21 +203,53 @@ class RingAudio:
                 self.tx_handle = handle
                 self.tx_ready.set()
 
-    async def _wait(self, event: asyncio.Event, seconds: float) -> None:
-        phase = "answer_confirmation" if event is self.confirmed else "peer_audio_handle"
+    async def _wait(self, event: asyncio.Event, seconds: float, *, allow_timeout=False) -> bool:
+        phase = (
+            "answer_confirmation"
+            if event is self.confirmed
+            else "media_probe_peer_handle"
+            if event is self.probe_peer_ready
+            else "peer_audio_handle"
+        )
         self._diag("wait_begin", phase=phase)
         waiter = asyncio.create_task(event.wait())
         ended = asyncio.create_task(self.ended.wait())
         try:
             done, _ = await asyncio.wait((waiter, ended), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
             self._diag("wait_result", phase=phase, received=waiter in done, ended=ended in done)
-            if waiter not in done or ended in done:
+            if ended in done:
+                raise ViperError("audio negotiation ended")
+            if waiter not in done and not allow_timeout:
                 raise ViperError("audio negotiation not confirmed")
             self._check(self.ring_key)
+            return waiter in done
         finally:
             waiter.cancel()
             ended.cancel()
             await asyncio.gather(waiter, ended, return_exceptions=True)
+
+    async def _probe_media_offer(self) -> None:
+        """One offer after a matching transport ACK, without claiming the call."""
+        self._check(self.ring_key)
+        if not self.probe_only or self.probe_policy is None or not self.answer_transport_acked.is_set() or self.owner:
+            raise ViperError("media diagnostic not authorized")
+        self.state = "media_probe"
+        self._diag("media_probe_begin")
+        await self._control(audio_offer(self.rx_handle))
+        await self._wait(self.probe_peer_ready, 3, allow_timeout=True)
+        self._check(self.ring_key)
+        reason = (
+            "media_probe_peer_handle"
+            if self.probe_peer_ready.is_set()
+            else "media_probe_answer_peer_handle"
+            if self.answer_peer_handle
+            else "media_probe_ack_only"
+            if self.probe_offer_acked.is_set()
+            else "media_probe_no_ack"
+        )
+        # No VOICE_STATUS, RTP, mic or RELEASE on this branch.
+        self._diag("media_probe_complete", result=reason)
+        await self._finish(reason, send_release=False)
 
     async def answer(self, key: str) -> None:
         """Attempt one explicit, ring-bound audio negotiation."""
@@ -200,7 +268,10 @@ class RingAudio:
                 # The existing Caeiros preview owns handshake and media handles.
                 # This sequence is experimental atop that handshake.
                 await self._control(ANSWER)
-                await self._wait(self.confirmed, 2)
+                confirmed = await self._wait(self.confirmed, 2, allow_timeout=self.probe_only)
+                if not confirmed and not self.owner:
+                    await self._probe_media_offer()
+                    return
                 offer = audio_offer(self.rx_handle)
                 await self._control(offer)
                 await self._wait(self.tx_ready, 3)
