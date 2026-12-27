@@ -109,19 +109,22 @@ class RingAudio:
     def _diag(self, stage, **metadata):
         # Bounded metadata only. Never include a packet body, address or exception text.
         if len(self.diagnostic) < 64:
-            self.diagnostic.append({
-                "ms": round((time.monotonic() - self._diagnostic_started) * 1000),
-                "stage": stage,
-                **metadata,
-            })
+            self.diagnostic.append(
+                {
+                    "ms": round((time.monotonic() - self._diagnostic_started) * 1000),
+                    "stage": stage,
+                    **metadata,
+                }
+            )
 
     def _live(self) -> bool:
         return self.state != "closed" and self.alive() and not self.conn.failed
 
     def _check(self, key: str) -> None:
         if key != self.ring_key or not self._live():
-            self._diag("check_not_live", key_matches=key == self.ring_key,
-                       state=self.state, connection_failed=self.conn.failed)
+            self._diag(
+                "check_not_live", key_matches=key == self.ring_key, state=self.state, connection_failed=self.conn.failed
+            )
             raise ViperError("ring changed or no longer active")
         if asyncio.get_running_loop().time() >= self.deadline:
             self._diag("check_deadline")
@@ -141,8 +144,7 @@ class RingAudio:
             if self.state == "media_probe" and body == audio_offer(self.rx_handle):
                 self.probe_offer_ack = (self.conn.sequence + 1) & 0xFF
                 self._diag("media_offer_expected_ack", ack=self.probe_offer_ack)
-            self._diag("send_begin", op=op, sequence=self.conn.sequence,
-                       expected_ack=self.answer_ack)
+            self._diag("send_begin", op=op, sequence=self.conn.sequence, expected_ack=self.answer_ack)
             try:
                 await asyncio.wait_for(self.conn.send(body, flags), 2)
             except BaseException as exc:
@@ -153,12 +155,16 @@ class RingAudio:
     def observe(self, packet) -> None:
         """Track the peer confirmation, media handle and release."""
         if self.state in ("answering", "media_probe"):
-            self._diag("rx_control", op=packet.opcode, flags=packet.flags,
-                       seq=packet.sequence, ack=packet.acknowledgement,
-                       expected_ack=self.probe_offer_ack if self.state == "media_probe" else self.answer_ack)
+            self._diag(
+                "rx_control",
+                op=packet.opcode,
+                flags=packet.flags,
+                seq=packet.sequence,
+                ack=packet.acknowledgement,
+                expected_ack=self.probe_offer_ack if self.state == "media_probe" else self.answer_ack,
+            )
             if packet.opcode in (MEDIA_REQUEST, 0x0012) and len(packet.body) >= 4:
-                self._diag("rx_media_metadata", op=packet.opcode,
-                           medium=packet.body[2], transport=packet.body[3])
+                self._diag("rx_media_metadata", op=packet.opcode, medium=packet.body[2], transport=packet.body[3])
         if packet.opcode == OP_RELEASE or packet.is_fin:
             self.peer_ended = True
             self.invalidate("peer_release")
@@ -167,8 +173,9 @@ class RingAudio:
             return
         bare_ack = packet.flags == FLAG_ACK and not packet.body
         handle = peer_audio_handle(packet.body)
-        valid_handle = (handle and handle not in self.forbidden_handles
-                        and handle != getattr(self.conn.session, "_ctpp_handle", None))
+        valid_handle = (
+            handle and handle not in self.forbidden_handles and handle != getattr(self.conn.session, "_ctpp_handle", None)
+        )
         if self.state == "media_probe":
             # Never promote ownership during this diagnostic, even on a late answer.
             if self.probe_offer_ack is not None and packet.acknowledgement == self.probe_offer_ack:
@@ -197,15 +204,19 @@ class RingAudio:
                 self.tx_ready.set()
 
     async def _wait(self, event: asyncio.Event, seconds: float, *, allow_timeout=False) -> bool:
-        phase = ("answer_confirmation" if event is self.confirmed else
-                 "media_probe_peer_handle" if event is self.probe_peer_ready else "peer_audio_handle")
+        phase = (
+            "answer_confirmation"
+            if event is self.confirmed
+            else "media_probe_peer_handle"
+            if event is self.probe_peer_ready
+            else "peer_audio_handle"
+        )
         self._diag("wait_begin", phase=phase)
         waiter = asyncio.create_task(event.wait())
         ended = asyncio.create_task(self.ended.wait())
         try:
             done, _ = await asyncio.wait((waiter, ended), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
-            self._diag("wait_result", phase=phase, received=waiter in done,
-                       ended=ended in done)
+            self._diag("wait_result", phase=phase, received=waiter in done, ended=ended in done)
             if ended in done:
                 raise ViperError("audio negotiation ended")
             if waiter not in done and not allow_timeout:
@@ -220,18 +231,22 @@ class RingAudio:
     async def _probe_media_offer(self) -> None:
         """One offer after a matching transport ACK, without claiming the call."""
         self._check(self.ring_key)
-        if (not self.probe_only or self.probe_policy is None
-                or not self.answer_transport_acked.is_set() or self.owner):
+        if not self.probe_only or self.probe_policy is None or not self.answer_transport_acked.is_set() or self.owner:
             raise ViperError("media diagnostic not authorized")
         self.state = "media_probe"
         self._diag("media_probe_begin")
         await self._control(audio_offer(self.rx_handle))
         await self._wait(self.probe_peer_ready, 3, allow_timeout=True)
         self._check(self.ring_key)
-        reason = ("media_probe_peer_handle" if self.probe_peer_ready.is_set() else
-                  "media_probe_answer_peer_handle" if self.answer_peer_handle else
-                  "media_probe_ack_only" if self.probe_offer_acked.is_set() else
-                  "media_probe_no_ack")
+        reason = (
+            "media_probe_peer_handle"
+            if self.probe_peer_ready.is_set()
+            else "media_probe_answer_peer_handle"
+            if self.answer_peer_handle
+            else "media_probe_ack_only"
+            if self.probe_offer_acked.is_set()
+            else "media_probe_no_ack"
+        )
         # No VOICE_STATUS, RTP, mic or RELEASE on this branch.
         self._diag("media_probe_complete", result=reason)
         await self._finish(reason, send_release=False)
