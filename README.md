@@ -93,11 +93,18 @@ command that deletes every registered user.
 
 ## Install
 
-1. In HACS, add this repository as a custom repository of type **Integration**:
-   `https://github.com/jstruggler/comelit-vip`
-   Install a reviewed stable release, not the development branch.
-2. Install **Comelit ViP Intercom** and restart Home Assistant.
-3. **Settings > Devices & services > Add integration > Comelit ViP Intercom**.
+1. Home Assistant 2026.11 and newer: open **Settings > Marketplace > Add from link**,
+   connect GitHub if prompted, and enter `https://github.com/jstruggler/comelit-vip`.
+   For Home Assistant 2026.10 and older, add the same URL in HACS as a custom
+   repository of type **Integration**.
+2. Install **Comelit ViP Intercom** from a reviewed stable release (not `develop`).
+   Restart Home Assistant if requested. If an integration entry already exists,
+   keep it; do not remove or add a duplicate entry.
+3. For a new installation only: **Settings > Devices & services > Add integration > Comelit ViP Intercom**.
+
+If you maintain local integrity checks or patches, retain a rollback and review
+release hashes before installing any newer version. Keep any local audio probe
+policy outside the integration directory.
 
 You need the panel's address and its installer password. Setup lists the app
 users it finds and asks which one to use, even when it finds only one (on a
