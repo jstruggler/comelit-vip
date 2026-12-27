@@ -52,6 +52,7 @@ def snapshot(audio):
         "rx_pcma_packets": audio.rx_packets,
         "tx_silence_packets": audio.tx_packets,
         "reason": audio.reason,
+        "diagnostic": list(audio.diagnostic),
     }
 
 
@@ -150,6 +151,7 @@ class Probe:
         try:
             while not audio.ended.is_set():
                 if self.eligible() is not audio:
+                    audio._diag("watch_policy_changed")
                     await audio.hangup(audio.ring_key)
                     break
 
@@ -180,6 +182,7 @@ class Probe:
             ):
                 raise HomeAssistantError("No matching live ring")
 
+            audio._diag("probe_authorized")
             audio.probe_only = True
 
             audio.deadline = min(audio.deadline, asyncio.get_running_loop().time() + 15)
@@ -193,6 +196,7 @@ class Probe:
                 return snapshot(audio)
 
             except BaseException as exc:
+                audio._diag("probe_error", exception=type(exc).__name__)
                 if not audio.ended.is_set():
                     await audio.hangup(audio.ring_key)
 

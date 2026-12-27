@@ -14,6 +14,7 @@ from homeassistant.setup import async_setup_component
 from custom_components.comelit_vip import CONFIG_SCHEMA
 from custom_components.comelit_vip.audio_probe import Probe
 from custom_components.comelit_vip.const import DOMAIN
+from custom_components.comelit_vip.viper.caeiros_audio import RELEASE, RingAudio
 
 POLICY = {
     "entrance": "12345678",
@@ -134,19 +135,25 @@ async def test_only_one_fresh_matching_entrance_ring_is_eligible(hass, monkeypat
 
 async def test_watchdog_hangs_up_when_policy_is_lost(hass):
     probe = Probe(hass, POLICY)
-    audio = SimpleNamespace(
-        ring_key="test",
-        state="answered",
-        owner=True,
-        tx_handle=1,
-        rx_packets=2,
-        tx_packets=3,
-        reason="test",
-        ended=asyncio.Event(),
-        hangup=AsyncMock(),
+    connection = SimpleNamespace(failed=False, control_lock=asyncio.Lock(), send=AsyncMock())
+    audio = RingAudio(
+        connection,
+        "test",
+        13,
+        lambda: True,
+        asyncio.get_running_loop().time() + 30,
+        AsyncMock(),
     )
+    audio.state = "active"
+    audio.owner = True
+    audio.answer_attempted = True
+    audio.tx_handle = 14
     probe.current = audio
     await probe.watch(audio)
-    audio.hangup.assert_awaited_once_with("test")
+    connection.send.assert_awaited_once_with(RELEASE, 0x60)
+    assert audio.ended.is_set()
+    assert audio.state == "closed"
     assert probe.current is None
     assert probe.last["ring_key"] == "test"
+    assert probe.last["state"] == "closed"
+    assert [event["stage"] for event in probe.last["diagnostic"]] == ["watch_policy_changed", "invalidate"]
