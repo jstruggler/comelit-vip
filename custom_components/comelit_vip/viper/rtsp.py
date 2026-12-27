@@ -17,6 +17,7 @@ import struct
 from collections.abc import Awaitable, Callable, Sequence
 
 from .call import VideoCall
+from .session import InboundVideoCall
 from .rtp import NAL_PPS, NAL_SPS, RtpPacket
 from .tasks import end_task
 
@@ -42,7 +43,7 @@ MAX_WRITE_BUFFER = 1 << 20
 # Timestamp gap between one call's last packet and the next call's first.
 RESTART_GAP = CLOCK_RATE // 10
 
-CallFactory = Callable[[str], Awaitable[VideoCall]]
+CallFactory = Callable[[str], Awaitable[VideoCall | InboundVideoCall]]
 
 
 class RelayBusyError(Exception):
@@ -118,7 +119,7 @@ class _Episode:
     def __init__(self, target: str) -> None:
         self.target = target
         self.task: asyncio.Task | None = None
-        self.call: VideoCall | None = None
+        self.call: VideoCall | InboundVideoCall | None = None
         self.ready = asyncio.Event()
         self.failure: Exception | None = None
 
@@ -165,6 +166,8 @@ class RtspRelay:
     async def start(self) -> str:
         """Bind the listener and return the stream URL."""
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        if self.port == 0:
+            self.port = self._server.sockets[0].getsockname()[1]
         self.log.info("RTSP relay listening on %s:%s/%s", self.host, self.port, self.path)
         return self.url()
 
@@ -178,6 +181,14 @@ class RtspRelay:
         """Return the entrance a live call is towards, if there is one."""
         episode = self._live()
         return episode.target if episode is not None else None
+
+    @property
+    def active_call(self) -> VideoCall | InboundVideoCall | None:
+        """Return the currently active ViP video call, if any."""
+        episode = self._live()
+        if episode is None:
+            return None
+        return episode.call
 
     async def stop(self) -> None:
         """Close the listener, drop clients and end any call.
@@ -269,6 +280,11 @@ class RtspRelay:
                 episode.call = None
                 with contextlib.suppress(Exception):
                     await call.close()
+                if isinstance(call, InboundVideoCall):
+                    # No redial: this episode belongs to one physical ring.
+                    for client in list(self._clients):
+                        self._drop(client)
+                    return
                 if left or self.viewers == 0:
                     return
                 self.log.debug("video call ended; restarting for %d viewer(s)", self.viewers)
@@ -278,6 +294,9 @@ class RtspRelay:
                 with contextlib.suppress(Exception):
                     await episode.call.close()
                 episode.call = None
+            if self.path == "comelit_inbound":
+                self._sps.pop(episode.target, None)
+                self._pps.pop(episode.target, None)
             if self._episode is episode:
                 self._episode = None
 
@@ -402,7 +421,7 @@ class RtspRelay:
             self.log.debug("bad RTSP request from %s: %s", peer, err)
             with contextlib.suppress(Exception):
                 await self._reply(writer, err.code, err.reason, "0")
-        except TimeoutError, asyncio.IncompleteReadError, ConnectionResetError, OSError, ValueError:
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionResetError, OSError, ValueError):
             pass
         finally:
             self.log.debug("RTSP client gone: %s", peer)
@@ -508,7 +527,10 @@ class RtspRelay:
         elif method == "PLAY":
             if not await self._try_call(writer, cseq, target):
                 return
-            client.playing = True
+            call = self.active_call
+            inbound = isinstance(call, InboundVideoCall)
+            if not inbound:
+                client.playing = True
             await self._reply(
                 writer,
                 200,
@@ -516,6 +538,16 @@ class RtspRelay:
                 cseq,
                 {"Session": client.session_id, "RTP-Info": f"url={url};seq={client.sequence};rtptime=0"},
             )
+            if inbound and not client.gone:
+                if call is not self.active_call or call.feed.ended:
+                    self._drop(client)
+                    return
+                for packet in call.replay.items:
+                    if client.backed_up:
+                        self._drop(client)
+                        return
+                    writer.write(client.rtp_frame(packet, self._generation))
+                client.playing = True
         elif method in ("TEARDOWN", "GET_PARAMETER", "SET_PARAMETER"):
             await self._reply(writer, 200, "OK", cseq, {"Session": client.session_id})
             if method == "TEARDOWN":
@@ -535,6 +567,10 @@ class RtspRelay:
         if path != self.path and not path.startswith(f"{self.path}/"):
             return None
         rest = [part for part in path[len(self.path) :].split("/") if part and not part.startswith("trackID=")]
+        if self.path == "comelit_inbound":
+            if len(rest) == 2 and rest[0] in self.targets and rest[1].isdigit():
+                return "/".join(rest)
+            return None
         if not rest:
             return self.targets[0]
         if len(rest) == 1 and rest[0] in self.targets:

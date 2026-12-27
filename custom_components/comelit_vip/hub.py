@@ -33,7 +33,7 @@ from .viper import DeviceInfo, PanelConfig, RingEvent, VideoCall, ViperSession, 
 from .viper.ctp import TAG_ENTRANCE, TAG_FLOOR_CALL
 from .viper.models import Actuator, Door
 from .viper.rtsp import DEFAULT_HOST, EXPOSED_HOST, RtspRelay
-from .viper.session import ViperAuthError, ViperError
+from .viper.session import ViperAuthError, ViperError, InboundVideoCall
 from .viper.tasks import end_task
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ class ComelitVipHub:
         self.expose_stream = expose_stream
         self.session = ViperSession(host, port, logger=logging.getLogger(f"{__package__}.viper"))
         self.relay: RtspRelay | None = None
+        self.inbound_relay: RtspRelay | None = None
         self.config: PanelConfig | None = None
         self.device: DeviceInfo | None = None
         self.last_ring: datetime | None = None
@@ -133,6 +134,17 @@ class ComelitVipHub:
                 _LOGGER.error("no video: the RTSP relay could not listen on port %s (%s)", self.rtsp_port, err)
             else:
                 self.relay = relay
+                inbound = RtspRelay(
+                    self._start_inbound_video, targets=entrances,
+                    host=DEFAULT_HOST, port=0, path="comelit_inbound",
+                    logger=logging.getLogger(f"{__package__}.inbound_rtsp"),
+                )
+                try:
+                    await inbound.start()
+                except OSError:
+                    _LOGGER.exception("CAEIROS inbound V4: loopback relay could not start")
+                else:
+                    self.inbound_relay = inbound
         self._supervisor = asyncio.create_task(self._supervise(), name="comelit_vip.link")
 
     async def async_shutdown(self) -> None:
@@ -145,12 +157,19 @@ class ComelitVipHub:
         if self.relay is not None:
             await self.relay.stop()
             self.relay = None
+        if self.inbound_relay is not None:
+            await self.inbound_relay.stop()
+            self.inbound_relay = None
         await self.session.close()
 
     async def _connect(self) -> None:
         """Authenticate, read the configuration, register for calls."""
         self.session.on_ring = self._on_ring
         self.session.on_call_end = self._on_call_end
+
+        # CAEIROS_6741W_FIRST_FRAME_V3
+        self.session.on_first_frame = self._on_first_frame
+
         self.session.on_disconnect = self._on_disconnect
         await self.session.connect()
         discovery = asyncio.create_task(async_discover(self.host)) if self.device is None else None
@@ -254,6 +273,9 @@ class ComelitVipHub:
         if self.relay is not None:
             with contextlib.suppress(Exception):
                 await self.relay.abandon_call()
+        if self.inbound_relay is not None:
+            with contextlib.suppress(Exception):
+                await self.inbound_relay.abandon_call()
         if delay:
             await asyncio.sleep(delay)
         if self._stopping:
@@ -405,6 +427,101 @@ class ComelitVipHub:
         if entrance and (self.snapshot_on_ring or self.record_on_ring):
             self._captures_owed[event.connection] = event.origin
 
+    @callback
+    def _on_first_frame(
+        self,
+        event: RingEvent,
+        h264: bytes,
+    ) -> None:
+        """Convert and publish the first frame captured during an inbound ring."""
+
+        if (
+            not event.origin
+            or not self._is_entrance_call(event)
+        ):
+            return
+
+        self.hass.async_create_task(
+            self._store_inbound_first_frame(
+                event.origin,
+                h264,
+                event.received_at,
+            ),
+            "comelit_vip.first_frame",
+        )
+
+    async def _store_inbound_first_frame(
+        self,
+        target: str,
+        h264: bytes,
+        ring_at: datetime,
+    ) -> None:
+        """Decode one Annex-B H264 access-unit to the camera snapshot cache."""
+
+        code, stdout, stderr = await self._run_ffmpeg_bytes(
+            (
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ),
+            h264,
+            timeout=10.0,
+        )
+
+        if (
+            code != 0
+            or not stdout
+            or not stdout.startswith(b"\xff\xd8")
+        ):
+            _LOGGER.warning(
+                "first-frame H264 decode failed for %s: %s",
+                target,
+                stderr.decode(
+                    errors="replace"
+                ).strip(),
+            )
+            return
+
+        # Não permitir que uma tarefa atrasada de um toque anterior
+        # substitua a fotografia de um toque mais recente.
+        if (
+            self.last_ring is not None
+            and ring_at < self.last_ring
+        ):
+            _LOGGER.debug(
+                "discarding stale first-frame for %s",
+                target,
+            )
+            return
+
+        self.snapshots[target] = stdout
+        self.snapshots_at[target] = datetime.now(UTC)
+
+        self._notify(
+            "snapshot",
+            {
+                "entrance": target,
+                "bytes": len(stdout),
+                "source": "inbound_first_frame",
+            },
+        )
+
+        _LOGGER.info(
+            "captured inbound first-frame for %s (%d JPEG bytes)",
+            target,
+            len(stdout),
+        )
+
     def _is_entrance_call(self, event: RingEvent) -> bool:
         """Return whether this call is from an entrance panel.
 
@@ -447,22 +564,112 @@ class ComelitVipHub:
             _LOGGER.error("could not take a picture of %s after the ring: %s", target, err)
 
     # ------------------------------------------------------------------ actions
-    async def async_open(self, target: Door | Actuator) -> None:
+    # CAEIROS_6741W_ACTUATOR_V31
+    async def async_open(
+        self,
+        target: Door | Actuator,
+    ) -> None:
+        """Fire a Door through Caeiros logic or an Actuator through 0x0020."""
+
+        if isinstance(
+            target,
+            Actuator,
+        ):
+            if not self.available:
+                raise ViperError(
+                    "not connected to the intercom"
+                )
+
+            try:
+                await self.session.open_actuator(
+                    target.address,
+                    target.module_index,
+                    target.output_index,
+                )
+
+            except ValueError as err:
+                raise ViperError(
+                    str(err)
+                ) from err
+
+            return
+
+        # CRÍTICO:
+        # Door continua a usar integralmente a lógica Caeiros v3,
+        # incluindo active VideoCall e active inbound call.
+        await self._async_open_door_caeiros(
+            target.address,
+            target.output_index,
+        )
+
+    async def _async_open_door_caeiros(self, address: str, output_index: int) -> None:
         """Fire a door release or an actuator."""
         if not self.available:
             raise ViperError("not connected to the intercom")
         try:
-            if isinstance(target, Actuator):
-                await self.session.open_actuator(target.address, target.module_index, target.output_index)
-            else:
-                await self.session.open_door(target.address, target.output_index)
+            # O 6741W aceita a abertura durante vídeo apenas através
+            # da ligação CTP já usada pela chamada ativa. Abrir uma nova
+            # ligação provoca RELEASE cause 8 (busy).
+            active_call = self.relay.active_call if self.relay is not None else None
+
+            if (
+                active_call is not None
+                and active_call.target == address
+                and active_call.conn is not None
+            ):
+                _LOGGER.debug(
+                    "opening %s relay %d through active video CTP connection",
+                    address,
+                    output_index,
+                )
+                await active_call.open_door(output_index)
+                return
+
+            # Durante uma chamada de entrada/campainha, o 6741W
+            # também recusa uma segunda ligação CTP (cause 8).
+            # Reutilizar a ligação criada pelo INVITE recebido.
+            if await self.session.open_door_on_active_inbound_call(
+                address,
+                output_index,
+            ):
+                _LOGGER.debug(
+                    "opening %s relay %d through active inbound CTP connection",
+                    address,
+                    output_index,
+                )
+                return
+
+            # Sem vídeo nem chamada inbound ativa mantém o percurso normal.
+            await self.session.open_door(address, output_index)
+
         except ValueError as err:
             raise ViperError(str(err)) from err
+
+    def inbound_feed(self, address: str):
+        feeds = [getattr(conn, "caeiros_video", None) for conn in self.session._connections.values()
+                 if not conn.failed and conn.event is not None and conn.event.origin == address]
+        feeds = [feed for feed in feeds if feed is not None and not feed.ended]
+        return max(feeds, key=lambda feed: feed.started, default=None)
+
+    async def _start_inbound_video(self, target: str) -> InboundVideoCall:
+        """Subscribe to the physical ring, never dial or terminate it."""
+        address, sep, ring_key = target.partition("/")
+        if not sep or self.config is None or not self.config.is_entrance(address):
+            raise ViperError("invalid inbound video target")
+        feed = self.inbound_feed(address)
+        if feed is None or feed.ring_key != ring_key:
+            raise ViperError("no active inbound video for this ring")
+        call = InboundVideoCall(target, feed)
+        await call.open()
+        _LOGGER.info("CAEIROS inbound V4: RTSP subscribed to inbound media")
+        return call
 
     async def _start_call(self, target: str) -> VideoCall:
         """Start a call towards one entrance, for the relay."""
         if self.config is None or not self.config.is_entrance(target):
             raise ViperError(f"{target} is not an entrance panel in the configuration")
+        if any(conn.event is not None and not conn.failed for conn in self.session._connections.values()):
+            raise ViperError("CAEIROS inbound V4: outbound video blocked during inbound call")
         call = VideoCall(self.session, target, logger=logging.getLogger(f"{__package__}.call"))
         await call.open()
         return call
@@ -547,6 +754,66 @@ class ComelitVipHub:
         return str(target)
 
     # ------------------------------------------------------------------ ffmpeg
+    async def _run_ffmpeg_bytes(
+        self,
+        args: Sequence[str],
+        data: bytes,
+        *,
+        timeout: float,
+    ) -> tuple[int, bytes, bytes]:
+        """Run ffmpeg with bytes on stdin and capture stdout/stderr."""
+
+        binary = self._ffmpeg_binary()
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                binary,
+                "-loglevel",
+                "error",
+                *args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+        except (OSError, FileNotFoundError) as err:
+            _LOGGER.error(
+                "cannot run %s for first-frame: %s",
+                binary,
+                err,
+            )
+            return 1, b"", str(err).encode()
+
+        self._processes.add(process)
+
+        try:
+            async with asyncio.timeout(timeout):
+                stdout, stderr = await process.communicate(
+                    data
+                )
+
+        except TimeoutError:
+            _LOGGER.error(
+                "%s first-frame decode took longer than %.0fs; stopping it",
+                binary,
+                timeout,
+            )
+            await _end(process)
+            return 1, b"", b"timed out"
+
+        except asyncio.CancelledError:
+            await _end(process)
+            raise
+
+        finally:
+            self._processes.discard(process)
+
+        return (
+            process.returncode or 0,
+            stdout or b"",
+            stderr or b"",
+        )
+
     async def _run_ffmpeg(self, args: Sequence[str], *, timeout: float, capture: bool) -> tuple[int, bytes, bytes]:
         """Run ffmpeg with a timeout, and make sure it is dead before returning."""
         binary = self._ffmpeg_binary()
@@ -583,7 +850,7 @@ class ComelitVipHub:
             from homeassistant.components.ffmpeg import get_ffmpeg_manager
 
             return get_ffmpeg_manager(self.hass).binary
-        except ImportError, KeyError, ValueError:
+        except (ImportError, KeyError, ValueError):
             _LOGGER.debug("the ffmpeg integration is not set up; falling back to ffmpeg on the path")
             return "ffmpeg"
 

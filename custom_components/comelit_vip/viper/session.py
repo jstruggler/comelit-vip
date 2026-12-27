@@ -14,7 +14,7 @@ import logging
 import secrets
 import socket
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, AsyncIterator
 from datetime import UTC, datetime
 from itertools import count
 
@@ -24,6 +24,8 @@ from .ctp import (
     FLAG_FIN,
     FLAG_SYN,
     OP_INVITE,
+    OP_CAPABILITIES,
+    OP_SETUP_ACK,
     OP_OPEN_ACTUATOR,
     OP_OPEN_DOOR,
     OP_REGISTER,
@@ -37,6 +39,7 @@ from .ctp import (
     peer_connection_id,
 )
 from .errors import ViperError
+from .caeiros_audio import RingAudio
 from .frames import (
     CLOSEACK_MAGIC,
     MGMT_HANDLE,
@@ -51,6 +54,7 @@ from .frames import (
     parse_mgmt,
 )
 from .models import PanelConfig, RingEvent
+from .rtp import RtpPacket, parse_rtp_packet
 from .tasks import end_task
 
 _LOGGER = logging.getLogger(__name__)
@@ -67,6 +71,7 @@ FIRST_HANDLE = 0x7474
 
 RingCallback = Callable[[RingEvent], None]
 CallEndCallback = Callable[[RingEvent, int | None], None]
+FirstFrameCallback = Callable[[RingEvent, bytes], None]
 DisconnectCallback = Callable[[Exception | None], None]
 
 
@@ -114,25 +119,38 @@ class CtpConnection:
         self.failed = False
         self.failure = ""
         self.end_reported = False
+        self.caeiros_audio: RingAudio | None = None
+
+        # CAEIROS_6741W_FIRST_FRAME_V3
+        #
+        # Serializa comandos de controlo enviados pela mesma ligação CTP
+        # inbound. ACKs automáticos não usam este lock para evitar deadlock.
+        self.control_lock = asyncio.Lock()
+        # Serializa todos os envios nesta ligação CTP.
+        self._send_lock = asyncio.Lock()
 
     async def send(self, body: bytes, flags: int = FLAG_DATA) -> None:
         """Send a packet on this connection."""
         # A displaced connection's id belongs to the inbound call now; a
         # RELEASE or FIN sent here would end that call on the panel.
-        if self.failed:
-            raise ViperConnectionError(self.failure)
-        packet = build_ctp_packet(
-            flags=flags,
-            connection=self.local_id,
-            sequence=self.sequence,
-            acknowledgement=self.acknowledgement,
-            body=body,
-            source=self.source,
-            destination=self.destination,
-        )
-        await self.session.send_ctp(packet)
-        if body:
-            self.sequence = (self.sequence + 1) & 0xFF
+        async with self._send_lock:
+            if self.failed:
+                raise ViperConnectionError(self.failure)
+
+            packet = build_ctp_packet(
+                flags=flags,
+                connection=self.local_id,
+                sequence=self.sequence,
+                acknowledgement=self.acknowledgement,
+                body=body,
+                source=self.source,
+                destination=self.destination,
+            )
+
+            await self.session.send_ctp(packet)
+
+            if body:
+                self.sequence = (self.sequence + 1) & 0xFF
 
     async def ack(self, packet: CtpPacket) -> None:
         """Acknowledge a packet."""
@@ -145,6 +163,8 @@ class CtpConnection:
 
     async def handle_incoming(self, packet: CtpPacket) -> None:
         """Take a packet the reader routed here."""
+        if self.caeiros_audio is not None:
+            self.caeiros_audio.observe(packet)
         if packet.body and self.auto_ack:
             await self.ack(packet)
         self.inbox.put_nowait(packet)
@@ -152,6 +172,8 @@ class CtpConnection:
     def fail(self, reason: str = "connection displaced by an inbound call") -> None:
         """End this connection and wake anything waiting on it."""
         self.failed = True
+        if self.caeiros_audio is not None:
+            self.caeiros_audio.invalidate('connection_failed')
         self.failure = reason
         self.inbox.put_nowait(None)
 
@@ -175,6 +197,352 @@ class CtpConnection:
                 return packet
             if packet.opcode == OP_RELEASE:
                 raise ViperRefusedError(packet.release_cause)
+
+
+
+
+# CAEIROS_6741W_FIRST_FRAME_V3
+#
+# Reconstitui apenas o primeiro access-unit H.264 utilizável.
+# Não é um decoder: apenas converte RTP packetization-mode=1 em Annex-B.
+class _InboundFirstFrameAssembler:
+    _START = b"\x00\x00\x00\x01"
+
+    def __init__(self) -> None:
+        self.sps: bytes | None = None
+        self.pps: bytes | None = None
+
+        self._timestamp: int | None = None
+        self._access_unit: list[bytes] = []
+
+        self._fu: bytearray | None = None
+        self._fu_timestamp: int | None = None
+        self._fu_next_sequence: int | None = None
+
+    def _reset_fu(self) -> None:
+        self._fu = None
+        self._fu_timestamp = None
+        self._fu_next_sequence = None
+
+    def _nals(self, packet: RtpPacket) -> list[bytes]:
+        payload = packet.payload
+
+        if not payload:
+            return []
+
+        kind = payload[0] & 0x1F
+
+        # Single NAL unit.
+        if 1 <= kind <= 23:
+            self._reset_fu()
+            return [payload]
+
+        # STAP-A.
+        if kind == 24:
+            self._reset_fu()
+
+            result: list[bytes] = []
+            offset = 1
+
+            while offset + 2 <= len(payload):
+                size = int.from_bytes(
+                    payload[offset:offset + 2],
+                    "big",
+                )
+                offset += 2
+
+                if size <= 0 or offset + size > len(payload):
+                    return []
+
+                result.append(
+                    payload[offset:offset + size]
+                )
+                offset += size
+
+            return result
+
+        # FU-A.
+        if kind == 28 and len(payload) >= 2:
+            indicator = payload[0]
+            header = payload[1]
+
+            start = bool(header & 0x80)
+            end = bool(header & 0x40)
+            nal_type = header & 0x1F
+
+            if start:
+                nal_header = bytes(
+                    [
+                        (indicator & 0xE0)
+                        | nal_type
+                    ]
+                )
+
+                self._fu = bytearray(
+                    nal_header + payload[2:]
+                )
+                self._fu_timestamp = packet.timestamp
+                self._fu_next_sequence = (
+                    packet.sequence + 1
+                ) & 0xFFFF
+
+            else:
+                if (
+                    self._fu is None
+                    or self._fu_timestamp != packet.timestamp
+                    or self._fu_next_sequence != packet.sequence
+                ):
+                    self._reset_fu()
+                    return []
+
+                self._fu.extend(payload[2:])
+                self._fu_next_sequence = (
+                    packet.sequence + 1
+                ) & 0xFFFF
+
+            if end and self._fu is not None:
+                nal = bytes(self._fu)
+                self._reset_fu()
+                return [nal]
+
+            return []
+
+        self._reset_fu()
+        return []
+
+    def feed(self, packet: RtpPacket) -> bytes | None:
+        if self._timestamp != packet.timestamp:
+            self._timestamp = packet.timestamp
+            self._access_unit = []
+
+        for nal in self._nals(packet):
+            if not nal:
+                continue
+
+            kind = nal[0] & 0x1F
+
+            if kind == 7:
+                self.sps = nal
+            elif kind == 8:
+                self.pps = nal
+            else:
+                self._access_unit.append(nal)
+
+        if not packet.marker:
+            return None
+
+        access_unit = self._access_unit
+        self._access_unit = []
+
+        if (
+            self.sps is None
+            or self.pps is None
+            or not any(
+                nal and (nal[0] & 0x1F) == 5
+                for nal in access_unit
+            )
+        ):
+            return None
+
+        nals = [
+            self.sps,
+            self.pps,
+            *access_unit,
+        ]
+
+        return b"".join(
+            self._START + nal
+            for nal in nals
+        )
+
+# CAEIROS_6741W_INBOUND_VIDEO_V4
+_INBOUND_PACKET_LIMIT = 1024
+_INBOUND_BYTE_LIMIT = 2 * 1024 * 1024
+_INBOUND_MEDIA_SECONDS = 48.0
+
+
+def _keyframe_packets(frame: bytes, last: RtpPacket) -> list[RtpPacket]:
+    """Repacketize a complete Annex-B IDR for a new RTP consumer."""
+    payloads = []
+    for nal in frame.split(b"\x00\x00\x00\x01"):
+        if not nal:
+            continue
+        if len(nal) <= 1200:
+            payloads.append(nal)
+            continue
+        indicator = (nal[0] & 0xE0) | 28
+        kind = nal[0] & 0x1F
+        for offset in range(1, len(nal), 1198):
+            end = min(offset + 1198, len(nal))
+            flag = (0x80 if offset == 1 else 0) | (0x40 if end == len(nal) else 0)
+            payloads.append(bytes((indicator, kind | flag)) + nal[offset:end])
+    return [RtpPacket(i == len(payloads) - 1, last.payload_type,
+                      (last.sequence - len(payloads) + 1 + i) & 0xFFFF,
+                      last.timestamp, last.ssrc, payload)
+            for i, payload in enumerate(payloads)]
+
+
+class _InboundGop:
+    """Bounded replay from the last complete IDR; no disk storage."""
+    def __init__(self) -> None:
+        self.assembler = _InboundFirstFrameAssembler()
+        self.items: list[RtpPacket] = []
+        self.size = 0
+        self.last_seq: int | None = None
+        self.au_timestamp: int | None = None
+        self.au_bytes = 0
+        self.au_packets = 0
+
+    def push(self, packet: RtpPacket) -> bytes | None:
+        if self.last_seq is not None and packet.sequence != (self.last_seq + 1) & 0xFFFF:
+            self.items.clear()
+            self.size = 0
+            self.assembler = _InboundFirstFrameAssembler()
+        self.last_seq = packet.sequence
+        if packet.timestamp != self.au_timestamp:
+            self.au_timestamp = packet.timestamp
+            self.au_bytes = 0
+            self.au_packets = 0
+        self.au_bytes += len(packet.payload)
+        self.au_packets += 1
+        if self.au_bytes > _INBOUND_BYTE_LIMIT or self.au_packets > _INBOUND_PACKET_LIMIT:
+            self.items.clear()
+            self.size = 0
+            self.assembler = _InboundFirstFrameAssembler()
+            return None
+        frame = self.assembler.feed(packet)
+        if frame is not None:
+            self.items = _keyframe_packets(frame, packet)
+            self.size = sum(len(p.payload) for p in self.items)
+        elif self.items:
+            self.items.append(packet)
+            self.size += len(packet.payload)
+        if len(self.items) > _INBOUND_PACKET_LIMIT or self.size > _INBOUND_BYTE_LIMIT:
+            self.items.clear()
+            self.size = 0
+        return frame
+
+
+class InboundVideoFeed:
+    """Media belongs to the inbound watcher; subscribers only receive RTP."""
+    def __init__(self, conn: CtpConnection) -> None:
+        self.conn = conn
+        self.ring_key = str(int(conn.event.received_at.timestamp() * 1000000))
+        self.started = asyncio.get_running_loop().time()
+        self.ready = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.ended = False
+        self.requesters = 0
+        self.source: tuple[int, int, int] | None = None
+        self.gop = _InboundGop()
+        self.candidates: dict[tuple[int, int, int], _InboundGop] = {}
+        self.queue: asyncio.Queue[RtpPacket | None] | None = None
+        self.queued_bytes = 0
+        self.last_media: float | None = None
+        self.packets_seen = 0
+
+    def push(self, handle: int, packet: RtpPacket) -> None:
+        if self.ended or self.conn.failed or not packet.payload or len(packet.payload) > 65523:
+            return
+        source = (handle, packet.ssrc, packet.payload_type)
+        if self.source is None:
+            if source not in self.candidates:
+                if len(self.candidates) >= 8:
+                    return
+                self.candidates[source] = _InboundGop()
+            candidate = self.candidates[source]
+            frame = candidate.push(packet)
+            if frame is None or not candidate.items:
+                return
+            self.source, self.gop = source, candidate
+            self.candidates.clear()
+            self.ready.set()
+            self.conn.session.log.info("CAEIROS inbound V4: complete IDR ready")
+        elif source == self.source:
+            self.gop.push(packet)
+            if self.queue is not None:
+                if self.queue.full() or self.queued_bytes + len(packet.payload) > 4 * 1024 * 1024:
+                    # No silent packet dropping: terminate only the consumer.
+                    self.detach(self.queue)
+                else:
+                    self.queue.put_nowait(packet)
+                    self.queued_bytes += len(packet.payload)
+        else:
+            return
+        self.last_media = asyncio.get_running_loop().time()
+        self.packets_seen += 1
+
+    async def attach(self) -> asyncio.Queue[RtpPacket | None]:
+        self.requesters += 1
+        try:
+            await asyncio.wait_for(self.ready.wait(), 12.0)
+            if self.ended or self.conn.failed or not self.gop.items or self.queue is not None:
+                raise ViperError("inbound video not available")
+            q: asyncio.Queue[RtpPacket | None] = asyncio.Queue(maxsize=2 * _INBOUND_PACKET_LIMIT)
+            for packet in self.gop.items:
+                q.put_nowait(packet)
+            self.queue = q
+            self.queued_bytes = sum(len(p.payload) for p in self.gop.items)
+            return q
+        finally:
+            self.requesters -= 1
+
+    def detach(self, q: asyncio.Queue[RtpPacket | None]) -> None:
+        if self.queue is q:
+            self.queue = None
+            self.queued_bytes = 0
+        while not q.empty():
+            q.get_nowait()
+        q.put_nowait(None)
+
+    def finish(self) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        if self.conn.caeiros_audio is not None:
+            self.conn.caeiros_audio.invalidate('feed_finished')
+        self.finished.set()
+        self.ready.set()
+        if self.queue is not None:
+            self.detach(self.queue)
+        self.gop.items.clear()
+        self.candidates.clear()
+        self.conn.session.log.info("CAEIROS inbound V4: media finished, packets=%d", self.packets_seen)
+
+
+class InboundVideoCall:
+    """RTSP adapter. Never sends INVITE, RELEASE, FIN or access commands."""
+    conn = None  # do not enter the outbound door-control path
+
+    def __init__(self, target: str, feed: InboundVideoFeed) -> None:
+        self.target, self.feed = target, feed
+        self.queue: asyncio.Queue[RtpPacket | None] | None = None
+        self.replay = _InboundGop()
+
+    async def open(self) -> None:
+        self.queue = await self.feed.attach()
+
+    async def packets(self) -> AsyncIterator[RtpPacket]:
+        q = self.queue
+        if q is None:
+            return
+        while not self.feed.ended and not self.feed.conn.failed:
+            try:
+                packet = await asyncio.wait_for(q.get(), 5.0)
+            except TimeoutError:
+                return
+            if packet is None or self.feed.ended or self.feed.conn.failed:
+                return
+            if self.feed.queue is q:
+                self.feed.queued_bytes = max(0, self.feed.queued_bytes - len(packet.payload))
+            self.replay.push(packet)
+            yield packet
+
+    async def close(self) -> None:
+        if self.queue is not None:
+            self.feed.detach(self.queue)
+            self.queue = None
+        self.replay.items.clear()
 
 
 class ViperSession:
@@ -202,6 +570,10 @@ class ViperSession:
         self.source: str | None = None
         self.on_ring: RingCallback | None = None
         self.on_call_end: CallEndCallback | None = None
+
+        # CAEIROS_6741W_FIRST_FRAME_V3
+        self.on_first_frame: FirstFrameCallback | None = None
+
         self.on_disconnect: DisconnectCallback | None = None
         self.last_rx: float = 0.0
         self.registered_at: float | None = None
@@ -468,9 +840,22 @@ class ViperSession:
             with contextlib.suppress(ViperError, OSError, ValueError):
                 await conn.handle_incoming(packet)
             return
+        # CAEIROS_6741W_FIRST_FRAME_V3
+        #
+        # O ACK do INVITE recebido é o próximo sequence que o peer
+        # espera da nossa direção. Isto é necessário quando reutilizamos
+        # a ligação inbound para enviar SETUP_ACK/media.
+        conn.sequence = packet.acknowledgement
+
         event = self._ring_event(packet)
         conn.call_id = event.call_id
         conn.event = event
+        if event.tag == b"PP":
+            for previous in self._connections.values():
+                older = getattr(previous, "caeiros_video", None)
+                if older is not None and previous.event.origin == event.origin:
+                    older.finish()
+            conn.caeiros_video = InboundVideoFeed(conn)
         self._connections[packet.connection] = conn
         self.log.info("incoming call raised by %s, carried from %s", event.origin or "?", packet.source)
         # Report the ring before the acknowledgement, which can fail.
@@ -519,28 +904,381 @@ class ViperSession:
             except Exception:
                 self.log.exception("call-end callback failed")
 
+    async def _capture_inbound_first_frame(
+        self,
+        conn: CtpConnection,
+        event: RingEvent,
+    ) -> tuple[bool, int | None]:
+        """Capture one H264 IDR access-unit from an entrance ring.
+
+        Returns (ended, cause).  No audio is requested and no new CTP
+        call is created.
+        """
+
+        # Só o posto exterior PP. Não tocar em chamadas internas/floor.
+        if event.tag != b"PP":
+            return False, None
+
+        # Não disputar o handler global com uma VideoCall já ativa.
+        if self._incoming_channel_handler is not None:
+            self.log.debug(
+                "first-frame skipped: media channel handler already in use"
+            )
+            return False, None
+
+        udp_handle = None
+        spare_rtpc_handle = None
+        video_handle = None
+        media_handle = None
+
+        assembler = _InboundFirstFrameAssembler()
+        feed = getattr(conn, "caeiros_video", None)
+        loop = asyncio.get_running_loop()
+        first_frame: asyncio.Future[bytes] = loop.create_future()
+
+        def _on_media(handle: int, payload: bytes) -> None:
+            try:
+                packet = parse_rtp_packet(payload)
+            except ValueError:
+                return
+
+            audio = conn.caeiros_audio
+            if audio is not None and audio.state in ('answering', 'active') and packet.payload_type in (0, 8):
+                audio.receive(packet)
+                return
+            if feed is not None:
+                try:
+                    feed.push(handle, packet)
+                except Exception:
+                    self.log.exception("CAEIROS inbound V4: RTP fanout failed")
+                    feed.finish()
+            frame = assembler.feed(packet)
+
+            if (
+                frame is not None
+                and not first_frame.done()
+            ):
+                first_frame.set_result(frame)
+
+        try:
+            # ----------------------------------------------------------
+            # CAPABILITIES do 6741W.
+            # ----------------------------------------------------------
+            deadline = loop.time() + 3.0
+            capabilities = None
+
+            while capabilities is None:
+                remaining = deadline - loop.time()
+
+                if remaining <= 0:
+                    raise ViperTimeoutError(
+                        "no inbound capabilities within 3s"
+                    )
+
+                packet = await conn.wait(
+                    timeout=remaining
+                )
+
+                if packet.opcode == OP_RELEASE:
+                    return True, packet.release_cause
+
+                if packet.is_fin:
+                    return True, None
+
+                if packet.opcode == OP_CAPABILITIES:
+                    capabilities = packet
+
+            # ----------------------------------------------------------
+            # SETUP_ACK.
+            #
+            # Validado experimentalmente no 6741W:
+            # o peer responde com ACK do sequence seguinte.
+            # ----------------------------------------------------------
+            async with conn.control_lock:
+                conn.sequence = capabilities.acknowledgement
+
+                setup_ack = (
+                    struct.pack(">H", OP_SETUP_ACK)
+                    + b"\x00" * 6
+                )
+
+                await conn.send(
+                    setup_ack,
+                    FLAG_DATA,
+                )
+
+                # Dar ao painel a oportunidade de confirmar o SETUP_ACK.
+                # ACKs automáticos continuam livres de control_lock.
+                try:
+                    packet = await conn.wait(
+                        timeout=2.0
+                    )
+                except ViperTimeoutError:
+                    packet = None
+
+                if packet is not None:
+                    if packet.opcode == OP_RELEASE:
+                        return True, packet.release_cause
+
+                    if packet.is_fin:
+                        return True, None
+
+            # ----------------------------------------------------------
+            # Geometria de canais já validada no probe v5.1.
+            # Nenhum AUDIO_OFFER é enviado.
+            # ----------------------------------------------------------
+            udp_handle = await self.open_channel(
+                "UDPM"
+            )
+
+            spare_rtpc_handle = await self.open_channel(
+                "RTPC"
+            )
+
+            video_handle = await self.open_channel(
+                "RTPC"
+            )
+
+            media_handle = (
+                video_handle + 1
+            ) & 0xFFFF
+
+            self.reserve_handle(
+                media_handle
+            )
+
+            for handle in (
+                spare_rtpc_handle,
+                video_handle,
+                media_handle,
+            ):
+                self.set_binary_handler(
+                    handle,
+                    _on_media,
+                )
+
+            # CAEIROS_AUDIO_PILOT_V01: passive until an explicit, ring-bound answer.
+            # No HA services or automatic callers are registered by this patch.
+            if feed is not None:
+                conn.caeiros_audio = RingAudio(
+                    conn, feed.ring_key, spare_rtpc_handle,
+                    lambda: (
+                        self._connections.get(conn.peer_id) is conn
+                        and not feed.ended and feed.ready.is_set()
+                        and self._writer is not None and not self._writer.is_closing()
+                    ),
+                    feed.started + _INBOUND_MEDIA_SECONDS,
+                    self._send_frame,
+                )
+                conn.caeiros_audio.forbidden_handles.update(self._open_handles - {spare_rtpc_handle})
+
+            video_settings = struct.pack(
+                "<HIHHHHBB",
+                0xFFFF,  # max payload
+                0,       # bitrate: panel decide
+                800,
+                480,
+                320,
+                240,
+                16,
+                0,
+            )
+
+            video_offer = (
+                bytes.fromhex(
+                    "00 11 14 32 00 00 00 00"
+                )
+                + struct.pack(
+                    "<H",
+                    video_handle,
+                )
+                + video_settings
+            )
+
+            async with conn.control_lock:
+                await conn.send(
+                    video_offer,
+                    FLAG_DATA,
+                )
+
+            try:
+                frame = await asyncio.wait_for(
+                    first_frame,
+                    timeout=8.0,
+                )
+            except TimeoutError:
+                self.log.warning(
+                    "first-frame: no complete H264 IDR from %s within 8s",
+                    event.origin,
+                )
+                return False, None
+
+            self.log.debug(
+                "first-frame: captured %d H264 bytes from %s",
+                len(frame),
+                event.origin,
+            )
+
+            if self.on_first_frame is not None:
+                try:
+                    self.on_first_frame(
+                        event,
+                        frame,
+                    )
+                except Exception:
+                    self.log.exception(
+                        "first-frame callback failed"
+                    )
+
+            # Keep the original media channels while an inbound-only RTSP
+            # consumer is interested. The watcher still owns CTP and RELEASE.
+            if feed is not None and not feed.ended:
+                end_at = feed.started + _INBOUND_MEDIA_SECONDS
+                refresh_at = loop.time() + 12.0
+                idle_at = loop.time() + 3.0
+                while loop.time() < end_at and not conn.failed and not feed.ended:
+                    if self._connections.get(conn.peer_id) is not conn:
+                        break
+                    if feed.queue is not None or feed.requesters:
+                        idle_at = loop.time() + 3.0
+                    elif loop.time() >= idle_at:
+                        break
+                    if feed.last_media is not None and loop.time() - feed.last_media > 5.0:
+                        self.log.warning("CAEIROS inbound V4: media silent")
+                        break
+                    if loop.time() >= refresh_at and (feed.queue is not None or feed.requesters):
+                        async with conn.control_lock:
+                            if conn.failed or self._connections.get(conn.peer_id) is not conn:
+                                break
+                            await conn.send(video_offer, FLAG_DATA)
+                        refresh_at = loop.time() + 15.0
+                    try:
+                        packet = await conn.wait(timeout=1.0)
+                    except ViperTimeoutError:
+                        continue
+                    if packet.opcode == OP_RELEASE:
+                        return True, packet.release_cause
+                    if packet.is_fin:
+                        return True, None
+            return False, None
+
+        except ViperRefusedError as err:
+            return True, err.cause
+
+        except ViperConnectionError:
+            raise
+
+        except (
+            ViperTimeoutError,
+            ViperError,
+            OSError,
+        ) as err:
+            self.log.warning(
+                "first-frame capture failed for %s: %s",
+                event.origin or "?",
+                err,
+            )
+            return False, None
+
+        finally:
+            if conn.caeiros_audio is not None:
+                await conn.caeiros_audio.hangup(conn.caeiros_audio.ring_key)
+            if feed is not None:
+                feed.finish()
+            for handle in (
+                spare_rtpc_handle,
+                video_handle,
+                media_handle,
+            ):
+                if handle is not None:
+                    self.set_binary_handler(
+                        handle,
+                        None,
+                    )
+
+            # media_handle foi apenas reservado localmente.
+            # Não enviar CLOSE para um canal que não abrimos via MGMT.
+            if media_handle is not None:
+                self._open_handles.discard(
+                    media_handle
+                )
+
+            for handle in (
+                video_handle,
+                spare_rtpc_handle,
+                udp_handle,
+            ):
+                if handle is None:
+                    continue
+
+                with contextlib.suppress(
+                    ViperError,
+                    OSError,
+                    ConnectionError,
+                ):
+                    await self.close_channel(
+                        handle
+                    )
+
     async def _watch_inbound_call(self, conn: CtpConnection, event: RingEvent) -> None:
         """Follow an inbound call until the panel releases it, then report its end."""
         cause: int | None = None
         deadline = asyncio.get_running_loop().time() + INBOUND_CALL_TIMEOUT
+
         try:
-            while True:
-                packet = await conn.wait(timeout=deadline - asyncio.get_running_loop().time())
-                if packet.opcode == OP_RELEASE:
-                    cause = packet.release_cause
-                    break
-                if packet.is_fin:
-                    break
+            try:
+                ended, capture_cause = (
+                    await self._capture_inbound_first_frame(conn, event)
+                )
+            finally:
+                feed = getattr(conn, "caeiros_video", None)
+                if feed is not None:
+                    feed.finish()
+
+            if ended:
+                cause = capture_cause
+
+            else:
+                while True:
+                    remaining = (
+                        deadline
+                        - asyncio.get_running_loop().time()
+                    )
+
+                    packet = await conn.wait(
+                        timeout=remaining
+                    )
+
+                    if packet.opcode == OP_RELEASE:
+                        cause = packet.release_cause
+                        break
+
+                    if packet.is_fin:
+                        break
+
             with contextlib.suppress(ViperError):
                 await conn.fin()
+
         except ViperTimeoutError:
-            self.log.debug("inbound call %s never released; dropping", conn.peer_id.hex())
+            self.log.debug(
+                "inbound call %s never released; dropping",
+                conn.peer_id.hex(),
+            )
+
         except ViperConnectionError:
-            self.log.debug("inbound call %s ended with the connection", conn.peer_id.hex())
+            self.log.debug(
+                "inbound call %s ended with the connection",
+                conn.peer_id.hex(),
+            )
+
         finally:
             self.release_connection(conn)
+
             if not conn.end_reported:
-                self._report_call_end(event, cause)
+                self._report_call_end(
+                    event,
+                    cause,
+                )
 
     # ------------------------------------------------------------------ channels
     async def open_channel(self, name: str, registration: bytes = b"") -> int:
@@ -697,29 +1435,88 @@ class ViperSession:
 
     def release_connection(self, conn: CtpConnection) -> None:
         """Drop a finished connection, unless its id has been handed to another."""
+        if conn.caeiros_audio is not None:
+            conn.caeiros_audio.invalidate('connection_released')
         if self._connections.get(conn.peer_id) is conn:
             del self._connections[conn.peer_id]
+
+    def active_inbound_call(
+        self,
+        target: str,
+    ) -> CtpConnection | None:
+        """Return an active inbound call for ``target``, if present."""
+        for conn in self._connections.values():
+            if conn.failed or conn.event is None:
+                continue
+
+            # Para uma chamada proveniente do posto exterior,
+            # event.origin contém o endereço ViP da entrada.
+            if conn.event.origin == target:
+                return conn
+
+        return None
+
+    async def open_door_on_active_inbound_call(
+        self,
+        target: str,
+        relay: int = 1,
+    ) -> bool:
+        """Open a door using the active inbound call connection.
+
+        A 6741W refuses a second CTP transaction while the entrance
+        panel is ringing. Reuse the CTP connection created by the
+        inbound INVITE instead.
+
+        Return True when an active inbound call was used.
+        """
+        if not 0 <= relay <= 0xFF:
+            raise ValueError("relay must fit in one byte")
+
+        if self._ctpp_handle is None:
+            raise ViperError("CTPP channel is not open")
+
+        conn = self.active_inbound_call(target)
+
+        if conn is None:
+            return False
+
+        body = (
+            struct.pack(">H", OP_OPEN_DOOR)
+            + encode_logaddr(target)
+            + bytes((relay,))
+        )
+
+        try:
+            # CAEIROS_6741W_FIRST_FRAME_V3
+            #
+            # Evita reutilizar o mesmo CTP sequence simultaneamente
+            # com SETUP_ACK / VIDEO_OFFER do first-frame.
+            async with conn.control_lock:
+                await conn.send(body, FLAG_DATA)
+
+        except ViperConnectionError:
+            # A chamada pode ter terminado exactamente entre a
+            # deteção acima e o envio. Nesse caso deixa o caller
+            # tentar o percurso normal.
+            return False
+
+        self.log.debug(
+            "opened %s relay %d through active inbound CTP connection",
+            target,
+            relay,
+        )
+
+        return True
 
     async def open_door(self, target: str, relay: int = 1, *, timeout: float = CTP_TIMEOUT) -> int:
         """Open ``relay`` on ``target``; return the release cause, 0 on success."""
         if not 0 <= relay <= 0xFF:
             raise ValueError("relay must fit in one byte")
-        body = struct.pack(">H", OP_OPEN_DOOR) + encode_logaddr(target) + bytes((relay,))
-        return await self._fire(target, body, timeout)
-
-    async def open_actuator(self, target: str, module: int, output: int = 1, *, timeout: float = CTP_TIMEOUT) -> int:
-        """Fire ``output`` of ``module`` on the actuator at ``target``; return the release cause, 0 on success."""
-        if not 0 <= module <= 0xFF or not 0 <= output <= 0xFF:
-            raise ValueError("module and output must each fit in one byte")
-        body = struct.pack(">HBB", OP_OPEN_ACTUATOR, module, output)
-        return await self._fire(target, body, timeout)
-
-    async def _fire(self, target: str, body: bytes, timeout: float) -> int:
-        """Send one command on a connection of its own and wait for the release."""
         if self._ctpp_handle is None:
             raise ViperError("CTPP channel is not open")
         conn = self._new_connection(destination=target)
         try:
+            body = struct.pack(">H", OP_OPEN_DOOR) + encode_logaddr(target) + bytes((relay,))
             await conn.send(body, FLAG_SYN)
             release = await conn.wait(opcode=OP_RELEASE, timeout=timeout)
             await conn.fin()
@@ -728,6 +1525,69 @@ class ViperSession:
         cause = release.release_cause
         if cause != 0:
             raise ViperRefusedError(cause)
+        return 0
+
+    # CAEIROS_6741W_ACTUATOR_V31
+    async def open_actuator(
+        self,
+        target: str,
+        module: int,
+        output: int = 1,
+        *,
+        timeout: float = CTP_TIMEOUT,
+    ) -> int:
+        """Fire an actuator using OP_OPEN_ACTUATOR 0x0020."""
+        if not 0 <= module <= 0xFF:
+            raise ValueError(
+                "module must fit in one byte"
+            )
+
+        if not 0 <= output <= 0xFF:
+            raise ValueError(
+                "output must fit in one byte"
+            )
+
+        if self._ctpp_handle is None:
+            raise ViperError(
+                "CTPP channel is not open"
+            )
+
+        body = struct.pack(
+            ">HBB",
+            OP_OPEN_ACTUATOR,
+            module,
+            output,
+        )
+
+        conn = self._new_connection(
+            destination=target
+        )
+
+        try:
+            await conn.send(
+                body,
+                FLAG_SYN,
+            )
+
+            release = await conn.wait(
+                opcode=OP_RELEASE,
+                timeout=timeout,
+            )
+
+            await conn.fin()
+
+        finally:
+            self.release_connection(
+                conn
+            )
+
+        cause = release.release_cause
+
+        if cause != 0:
+            raise ViperRefusedError(
+                cause
+            )
+
         return 0
 
     def new_call_connection(self, target: str) -> CtpConnection:
