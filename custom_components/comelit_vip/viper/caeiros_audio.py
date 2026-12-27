@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import struct
+import time
 from collections.abc import Awaitable, Callable
 
 from .ctp import FLAG_DATA, OP_RELEASE, OP_SETUP_ACK, encode_logaddr
@@ -96,25 +97,53 @@ class RingAudio:
         self.peer_ended = False
         self.probe_only = False
         self.forbidden_handles = {0}
+        self.diagnostic = []
+        self._diagnostic_started = time.monotonic()
+
+    def _diag(self, stage, **metadata):
+        # Bounded metadata only. Never include a packet body, address or exception text.
+        if len(self.diagnostic) < 64:
+            self.diagnostic.append({
+                "ms": round((time.monotonic() - self._diagnostic_started) * 1000),
+                "stage": stage,
+                **metadata,
+            })
 
     def _live(self) -> bool:
         return self.state != "closed" and self.alive() and not self.conn.failed
 
     def _check(self, key: str) -> None:
         if key != self.ring_key or not self._live():
+            self._diag("check_not_live", key_matches=key == self.ring_key,
+                       state=self.state, connection_failed=self.conn.failed)
             raise ViperError("ring changed or no longer active")
         if asyncio.get_running_loop().time() >= self.deadline:
+            self._diag("check_deadline")
             raise ViperError("audio deadline expired")
 
     async def _control(self, body: bytes, flags: int = FLAG_DATA) -> None:
+        op = int.from_bytes(body[:2], "big")
+        self._diag("control_lock_wait", op=op, locked=self.conn.control_lock.locked())
         async with self.conn.control_lock:
+            self._diag("control_lock_acquired", op=op)
             self._check(self.ring_key)
             if body == ANSWER and self.state == "answering":
                 self.answer_ack = (self.conn.sequence + 1) & 0xFF
-            await asyncio.wait_for(self.conn.send(body, flags), 2)
+            self._diag("send_begin", op=op, sequence=self.conn.sequence,
+                       expected_ack=self.answer_ack)
+            try:
+                await asyncio.wait_for(self.conn.send(body, flags), 2)
+            except BaseException as exc:
+                self._diag("send_error", op=op, exception=type(exc).__name__)
+                raise
+            self._diag("send_done", op=op, sequence=self.conn.sequence)
 
     def observe(self, packet) -> None:
         """Track the peer confirmation, media handle and release."""
+        if self.state == "answering":
+            self._diag("rx_control", op=packet.opcode, flags=packet.flags,
+                       seq=packet.sequence, ack=packet.acknowledgement,
+                       expected_ack=self.answer_ack)
         if packet.opcode == OP_RELEASE or packet.is_fin:
             self.peer_ended = True
             self.invalidate("peer_release")
@@ -132,10 +161,14 @@ class RingAudio:
                 self.tx_ready.set()
 
     async def _wait(self, event: asyncio.Event, seconds: float) -> None:
+        phase = "answer_confirmation" if event is self.confirmed else "peer_audio_handle"
+        self._diag("wait_begin", phase=phase)
         waiter = asyncio.create_task(event.wait())
         ended = asyncio.create_task(self.ended.wait())
         try:
             done, _ = await asyncio.wait((waiter, ended), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+            self._diag("wait_result", phase=phase, received=waiter in done,
+                       ended=ended in done)
             if waiter not in done or ended in done:
                 raise ViperError("audio negotiation not confirmed")
             self._check(self.ring_key)
@@ -156,6 +189,7 @@ class RingAudio:
                 raise ViperError("not enough time left in existing media session")
             self.state = "answering"
             self.answer_attempted = True
+            self._diag("answer_started")
             try:
                 # The existing Caeiros preview owns handshake and media handles.
                 # This sequence is experimental atop that handshake.
@@ -169,7 +203,8 @@ class RingAudio:
                 self._check(key)
                 self.state = "active"
                 self.tx_task = asyncio.create_task(self._send_loop())
-            except BaseException:
+            except BaseException as exc:
+                self._diag("answer_error", exception=type(exc).__name__)
                 await self._finish("negotiation_failed", send_release=True)
                 raise
 
@@ -249,6 +284,8 @@ class RingAudio:
 
     def invalidate(self, reason: str) -> None:
         """Immediate fail-closed, including peer release and displaced ring."""
+        if self.answer_attempted:
+            self._diag("invalidate", reason=reason)
         self.state = "closed"
         self.reason = reason
         self.ended.set()
