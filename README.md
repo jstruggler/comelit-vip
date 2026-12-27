@@ -4,8 +4,14 @@ Local control of a Comelit ViP or SimpleBus video door entry system. It speaks
 the native ViP protocol on your own network, TCP port 64100. No cloud, no
 Comelit account, no polling.
 
+This maintained fork of [jfmlima/comelit-vip](https://github.com/jfmlima/comelit-vip)
+adds ring-bound video and 6741W compatibility improvements. Version 0.2.0
+was verified in a controlled physical 6741W installation for video, ring
+handling, native monitor/app answering and explicit relay operation. Other
+installations must validate compatibility before use.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/jfmlima/comelit-vip/ci.yml?label=CI)](https://github.com/jfmlima/comelit-vip/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/jstruggler/comelit-vip/ci.yml?label=CI)](https://github.com/jstruggler/comelit-vip/actions/workflows/ci.yml)
 [![HACS: custom](https://img.shields.io/badge/HACS-custom-orange.svg)](https://hacs.xyz)
 
 ## Entities
@@ -15,6 +21,7 @@ Comelit account, no polling.
 | `button.*` | One per entry in the panel's door and actuator address books. Fires the relay. |
 | `event.*_doorbell` | `ring` when somebody is at an entrance panel, `internal_call` for a call raised anywhere else, `call_ended` when either finishes. Also on the bus as `comelit_vip_event`. |
 | `camera.*_entrance` | One per entrance panel. Shows the last still, not a live picture. |
+| Inbound live camera (per entrance) | Ring-scoped live video from the incoming call; no outbound dial. |
 | `button.*_update_snapshot` | One per entrance panel. Takes a fresh still. |
 
 It can also record a clip on each ring. The panel's own stored recordings
@@ -33,11 +40,12 @@ entrance call also carries the panel's name in `entrance`.
 
 ## Not included
 
-- **Audio.** The protocol carries G.711 in both directions; none of it is
-  implemented.
+- **Full two-way audio.** Experimental G.711 A-law transport is available
+  only through the optional administrator diagnostic below; there is no
+  microphone input, audio playback or intercom UI.
 - **The panel's stored video messages.** No known way to read them.
-- **Answering a call.** A ring is reported; answering is left to the monitor
-  and the Comelit app.
+- **Normal call answering.** Use the monitor or Comelit app. There is no
+  automatic answer; the short diagnostic is not a normal answering feature.
 
 ## Hardware
 
@@ -85,10 +93,18 @@ command that deletes every registered user.
 
 ## Install
 
-1. In HACS, add this repository as a custom repository of type **Integration**:
-   `https://github.com/jfmlima/comelit-vip`
-2. Install **Comelit ViP Intercom** and restart Home Assistant.
-3. **Settings > Devices & services > Add integration > Comelit ViP Intercom**.
+1. Home Assistant 2026.11 and newer: open **Settings > Marketplace > Add from link**,
+   connect GitHub if prompted, and enter `https://github.com/jstruggler/comelit-vip`.
+   For Home Assistant 2026.10 and older, add the same URL in HACS as a custom
+   repository of type **Integration**.
+2. Install **Comelit ViP Intercom** from a reviewed stable release (not `develop`).
+   Restart Home Assistant if requested. If an integration entry already exists,
+   keep it; do not remove or add a duplicate entry.
+3. For a new installation only: **Settings > Devices & services > Add integration > Comelit ViP Intercom**.
+
+If you maintain local integrity checks or patches, retain a rollback and review
+release hashes before installing any newer version. Keep any local audio probe
+policy outside the integration directory.
 
 You need the panel's address and its installer password. Setup lists the app
 users it finds and asks which one to use, even when it finds only one (on a
@@ -126,14 +142,17 @@ silent for two seconds is ended and started again while anyone is still
 watching, so a live view runs in cycles of about a minute with a gap of a few
 seconds between them.
 
-A call held by this integration does not stop the doorbell: the wall monitor
-still rings, can answer, and can open the door. The panel refuses a new call
-from a second client while one is up. While a ring is in progress it refuses
-both a call and a door release from this integration (cause 8, "busy"); the
-wall monitor and the app are not affected, because they answer the ring. An
-unanswered ring keeps the panel busy for about a minute. The panel releases
-an answered call when it ends; an unanswered ring it never releases, so the
-doorbell reports "call ended" with no cause two minutes after such a ring.
+The fork can subscribe to video on an existing inbound entrance call without
+starting a second call. The dedicated inbound live camera uses a loopback-only
+relay scoped to the current ring; stale streams must not be reused across rings.
+The first inbound frame can update the still-image cache.
+
+On a 6741W, a separate outbound CTP call can be refused during a ring (cause 8,
+"busy"). The fork blocks new outbound video in this situation and routes an
+explicit door release over the matching active video or inbound CTP connection
+when available. Actuator commands retain their dedicated protocol path. There
+is no automatic access command. Confirm these behaviours on your own panel
+before production use.
 
 Two options start a call on their own: taking a still on a ring and recording
 a clip on a ring. Both are off by default. Because the panel refuses an
@@ -165,6 +184,38 @@ can reach the port can keep the panel in a call for as long as it stays
 connected. That does not block the doorbell, but it does block any other
 client's calls and the ring captures above.
 
+## Optional audio diagnostic (experimental)
+
+Normal installations do not register the diagnostic services. To enable them
+explicitly, configure a local YAML policy while retaining an existing config
+entry. The following uses fictional placeholders, not actual Home Assistant
+entities or installation settings:
+
+```yaml
+comelit_vip:
+  audio_probe:
+    entrance: "12345678"
+    event_entity: event.example_ring
+    required_states:
+      input_boolean.example_probe_allowed: "on"
+      binary_sensor.example_guard_failed: "off"
+```
+
+Replace the example address and entities with the exact entrance, ring event,
+and a complete set of local safety conditions suitable for the installation.
+The non-empty state map must match exactly; missing, unavailable and unknown
+states block the probe. Do not publish local policy or credentials.
+
+The active administrator can explicitly call
+`comelit_vip.audio_probe_status`, `comelit_vip.audio_probe_answer` (with the
+current eligible `ring_key`) or `comelit_vip.audio_probe_hangup` (with the
+active `ring_key`). The probe requires exactly one fresh matching entrance
+ring and recent inbound media. It can negotiate audio and transmit silence
+for at most 15 seconds, with a policy watchdog. This may claim a real incoming
+call: use only for controlled diagnostics, not routine automation. No
+microphone, audio playback or access command is provided. The optional probe's physical audio negotiation is not established; it is an
+experimental diagnostic, not a supported two-way audio or answering feature.
+
 ## Layout
 
 ```
@@ -191,7 +242,8 @@ are not listed separately.
 ## Credit
 
 Comelit does not document the ViP protocol. This work builds on public reverse
-engineering by others:
+engineering by others, and retains the original work of
+[jfmlima/comelit-vip](https://github.com/jfmlima/comelit-vip):
 
 - [madchicken/comelit-client](https://github.com/madchicken/comelit-client) for channel framing, door open, and where the token lives
 - [grdw/viper-client](https://github.com/grdw/viper-client) and [the write-up](https://grdw.nl/2023/01/28/my-intercom-part-1.html) for channel names and UDP discovery

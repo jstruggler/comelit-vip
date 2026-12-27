@@ -76,7 +76,7 @@ async def test_relay_bind_host(hass, panel, monkeypatch):
     bound = []
 
     async def _remember(self):
-        bound.append(self.host)
+        bound.append((self.path, self.host))
         return ""
 
     monkeypatch.setattr("custom_components.comelit_vip.hub.async_discover", _no_discovery)
@@ -86,7 +86,12 @@ async def test_relay_bind_host(hass, panel, monkeypatch):
         await hub.async_setup()
         await hub.async_shutdown()
 
-    assert bound == [DEFAULT_HOST, EXPOSED_HOST]
+    assert bound == [
+        ("comelit", DEFAULT_HOST),
+        ("comelit_inbound", DEFAULT_HOST),
+        ("comelit", EXPOSED_HOST),
+        ("comelit_inbound", DEFAULT_HOST),
+    ]
 
 
 async def test_lost_link_abandons_call(hass, panel, monkeypatch):

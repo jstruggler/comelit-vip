@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -11,6 +12,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .audio_probe import AUDIO_PROBE_SCHEMA, CONF_AUDIO_PROBE, register
 from .const import (
     CONF_EXPOSE_STREAM,
     CONF_RECORD_ON_RING,
@@ -35,6 +37,21 @@ PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.CAMERA, Platform.EVENT]
 _MAC_RE = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.IGNORECASE)
 
 type ComelitVipEntry = ConfigEntry[ComelitVipHub]
+
+# A config entry works without YAML. Only an explicit local policy enables the
+# diagnostic audio services; an ordinary installation registers none of them.
+CONFIG_SCHEMA = vol.Schema(
+    {vol.Optional(DOMAIN): vol.Schema({vol.Optional(CONF_AUDIO_PROBE): AUDIO_PROBE_SCHEMA})},
+    extra=vol.ALLOW_EXTRA,
+)
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Enable the optional ring probe only when explicitly configured."""
+    policy = config.get(DOMAIN, {}).get(CONF_AUDIO_PROBE)
+    if policy is not None:
+        register(hass, policy)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ComelitVipEntry) -> bool:

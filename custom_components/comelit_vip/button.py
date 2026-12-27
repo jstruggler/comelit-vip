@@ -47,6 +47,7 @@ class ComelitVipOpenButton(ComelitVipEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Press the button."""
         try:
+            # CAEIROS_6741W_ACTUATOR_V31
             await self.hub.async_open(self._target)
         except ViperError as err:
             raise HomeAssistantError(f"could not open {self._target.name}: {err}") from err

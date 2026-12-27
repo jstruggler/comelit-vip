@@ -1,15 +1,19 @@
 [project]
 name = "comelit-vip"
-version = "0.1.0"
+version = "0.2.0"
 description = "Home Assistant integration for Comelit ViP video door entry (door, ring, live view)"
 requires-python = ">=3.14.2"
 
 [dependency-groups]
 dev = [
-    # pytest and pytest-asyncio are pinned by pytest-homeassistant-custom-component.
-    "homeassistant>=2026.8.2",
-    "pytest-homeassistant-custom-component>=0.13.325",
-    "ruff>=0.14",
+    # Keep the test harness and its Home Assistant release in lockstep.
+    # HA 2026.10.4's Bluetooth manifest pins habluetooth==7.1.2;
+    # newer habluetooth removes recover_adapter, which the harness mocks.
+    # This constraint affects development/CI only, never the integration runtime.
+    "homeassistant==2026.10.4",
+    "pytest-homeassistant-custom-component==0.13.375",
+    "habluetooth==7.1.2",
+    "ruff==0.17.8",
     # Runtime requirements of the camera, stream and ffmpeg components, which
     # HA installs itself outside tests.
     "PyTurboJPEG",

@@ -7,6 +7,7 @@ import asyncio
 import pytest
 from fake_panel import ENTRANCE, OUR_ADDRESS, FakePanel, until
 
+from custom_components.comelit_vip.viper.frames import CLOSE_MAGIC, OPEN_MAGIC, parse_mgmt
 from custom_components.comelit_vip.viper.models import RingEvent
 from custom_components.comelit_vip.viper.session import ViperError, ViperSession
 
@@ -161,6 +162,30 @@ async def test_incoming_channel_acked(session, panel):
     handle = await panel.open_channel_towards_client("RTPC")
 
     await until(lambda: handle in panel.client_acked)
+
+
+async def test_cancelled_channel_open_cleans_up_its_own_handle():
+    session = ViperSession("127.0.0.1")
+    opened = asyncio.Event()
+    messages = []
+
+    async def fake_send(handle, payload):
+        magic, channel, _ = parse_mgmt(payload)
+        messages.append((magic, channel))
+        if magic == OPEN_MAGIC:
+            opened.set()
+
+    session._send_frame = fake_send
+    task = asyncio.create_task(session.open_channel("RTPC"))
+    await asyncio.wait_for(opened.wait(), timeout=1)
+    channel = messages[0][1]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert messages == [(OPEN_MAGIC, channel), (CLOSE_MAGIC, channel)]
+    assert channel not in session._open_waiters
+    assert channel not in session._open_handles
 
 
 async def test_close_fails_waiters(session, panel):

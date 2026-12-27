@@ -30,6 +30,7 @@ from .ctp import (
     FLAG_SYN,
     OP_CAPABILITIES,
     OP_MEDIA_REQUEST,
+    OP_OPEN_DOOR,
     OP_RELEASE,
     OP_SETUP_ACK,
     encode_logaddr,
@@ -91,6 +92,8 @@ class VideoCall:
         self._media_watcher: asyncio.Task | None = None
         self._refresher: asyncio.Task | None = None
         self._last_media: float | None = None
+        # Serializa comandos CTP durante vídeo (refresh / abertura).
+        self._control_lock = asyncio.Lock()
         # What the panel still has to be told, if a close was cut short.
         self._release_conn: CtpConnection | None = None
         self._pending_handles: list[int] = []
@@ -193,10 +196,28 @@ class VideoCall:
     async def _request_video(self) -> None:
         if self.conn is None or self.video_handle is None:
             return
-        await self.conn.send(
-            _VIDEO_OFFER + struct.pack("<H", self.video_handle) + _video_settings(self.resolution, self.bitrate),
-            FLAG_DATA,
-        )
+        async with self._control_lock:
+            await self.conn.send(
+                _VIDEO_OFFER + struct.pack("<H", self.video_handle) + _video_settings(self.resolution, self.bitrate),
+                FLAG_DATA,
+            )
+
+    async def open_door(self, relay: int = 1) -> None:
+        """Open a door using the CTP connection of the active video call.
+
+        The 6741W refuses a second CTP connection while a video call is
+        active (cause 8 / busy).  The official client sends OP_OPEN_DOOR
+        on the existing call connection instead.
+        """
+        if self.conn is None:
+            raise ViperError("video call has no active CTP connection")
+        if not 0 <= relay <= 0xFF:
+            raise ValueError("relay must fit in one byte")
+
+        body = struct.pack(">H", OP_OPEN_DOOR) + encode_logaddr(self.target) + bytes((relay,))
+
+        async with self._control_lock:
+            await self.conn.send(body, FLAG_DATA)
 
     async def _refresh_video(self) -> None:
         """Repeat the video request before the panel's media lease runs out."""
