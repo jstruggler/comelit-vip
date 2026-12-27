@@ -2,14 +2,19 @@
 
 The `main` branch tracks the approved baseline; use `develop` for integration and testing. Do not install the development branch in a production Home Assistant instance.
 
-## Imported development baseline
+## Release 0.2.0 candidate
 
-The development branch contains reusable changes for the 6741W, including inbound video, local RTSP handling, access command handling, and an experimental ring-bound G.711 A-law (PCMA) transport. It is not a complete audio/intercom feature. The experimental transport has no registered HA answer service or public microphone input in this import. No automatic answer is enabled. The installation-specific diagnostic probe and its setup hook are deliberately excluded; they are not required for the generic integration. Keep site-specific policies, addresses and credentials outside the public source tree.
+The development branch contains reusable changes for the 6741W: ring-bound inbound video, a local RTSP relay, access-command compatibility, and experimental G.711 A-law (PCMA) transport. It is not a full audio/intercom feature. An administrator-only diagnostic probe can be enabled by an explicit local YAML policy, but no service is registered by default. Keep site-specific policies, addresses and credentials outside the public source tree. No automatic answer is enabled.
+
+`docs/release-integrity-0.2.0.json` inventories the integration's Python and JSON source files (including translation data). The file is generated from the candidate sources; approve it from the reviewed committed revision, not from an untrusted local installation. A deployment verifier must compare exact hashes, reject missing or extra source files and symlinks, and retain the previous known-good profile for rollback. Images, caches and files outside the integration are not covered by this source inventory.
 
 ## Validation and release checklist
 
-- Run the upstream CI and isolated ring audio tests with Python 3.14.2 or newer and supported Home Assistant versions.
-- Validate inbound video, RTSP, door/actuator behavior and session/registration recovery against the existing integration.
-- Validate actual audio negotiation and call lifecycle on a physical panel in a controlled test; fake-panel tests alone are insufficient.
-- Update version metadata and changelog only after review and acceptance. Keep the upstream MIT license and attribution.
+- Run lint, unit/integration tests, HACS and hassfest checks on the supported test matrix.
+- Verify existing config entry, entity IDs, registration, RTSP and inbound video with a physical panel.
+- Validate explicit door/actuator commands in controlled tests with somebody on site; no automatic access commands.
+- Validate ring lifecycle, monitor and app behaviour, and actual audio negotiation in controlled tests. Fake-panel tests alone are insufficient.
+- Validate the site's existing integrity guard, the old and new profiles, rejection of partial installs, and rollback.
 - Publish only a reviewed, tagged stable release. Keep a rollback package and do not switch HACS to this fork until the migration plan is validated.
+
+Keep the upstream MIT license and attribution.

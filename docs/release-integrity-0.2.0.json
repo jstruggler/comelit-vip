@@ -1,0 +1,39 @@
+{
+  "version": "0.2.0",
+  "algorithm": "sha256",
+  "root": "custom_components/comelit_vip",
+  "scope": [
+    ".py",
+    ".json"
+  ],
+  "files": {
+    "__init__.py": "f209649d5328730807de995de53825d9f04fa24b51b09dbd4cf4437872a4aa30",
+    "audio_probe.py": "4aee66bbc9a21f550d486c28b97e40656251ee5b775c14fa35e1e2c409c112e5",
+    "button.py": "c9066427a18a8543fbefbce42125652dc31b55cf039b67a367d9df598c61304f",
+    "camera.py": "65c67edb5c77f74ca33488326a9eb6ab9ab447a40b69a22e67d977c185b822fd",
+    "config_flow.py": "9f50ca50800aa0a3e7845ffe8d254a7234154dfce90a93872494476bedd3bb56",
+    "const.py": "3e4ec838e5d372873cfc6e2ca8885390d3c8291b1012deecbea9d94bb9b91816",
+    "diagnostics.py": "0a5a59700b5e7a2232416f42cf2fb9373e10e7f73c0c6093bef183c51b2ec876",
+    "entity.py": "74126c1a3c41a26e01c9c3c14f8c39e4eb5de01df2be9769ab8b48567cd3a94c",
+    "event.py": "c11b54975e1c32435880bb6c2178b478b295bc0c20f5a0650e0b173a23cf44fb",
+    "hub.py": "48192999645d9920cdf278a8f501ed13cbb595fec06750ef3c467e5fc373ba3a",
+    "icons.json": "096bf02f2e593cc48ad1d22d1cb9f7d6a11b33c69d58844772d0bde5b9b784d4",
+    "manifest.json": "589fb0d4c03aff15f4503b5ee4852c8f53f55b3e438fe4f41cbd4c8285678997",
+    "strings.json": "04291b8f47d81f56ea2346e2c242eb55e8f676a329abcfc43df8d996f4528686",
+    "translations/en.json": "04291b8f47d81f56ea2346e2c242eb55e8f676a329abcfc43df8d996f4528686",
+    "translations/it.json": "b9887564188adf0a54a2346c88a67c481f2d9fca979d0287a98c7483d194f0ab",
+    "viper/__init__.py": "e41b3720207a5a1d406ceae297ff5ba1f21814be23633fa306d8135115161fac",
+    "viper/caeiros_audio.py": "4581bd39aabb91bc838d3cd9548a017774d7443c43aa9292e13b6352121731f1",
+    "viper/call.py": "c10618d98236607f06c5d76353ad3bfd3f2a82403e0c5b22e95f36a796e169bc",
+    "viper/ctp.py": "10ab3d2485a86bcb14242041fa75e12d87b67b8d7759ecb1dddfabd73f1724fc",
+    "viper/discovery.py": "b2d1cd5ccda08dae53e4cd3dfd4a8d662df8ef4b88c673bda53c9e840ea378ee",
+    "viper/errors.py": "5695967af421b695062758889f0870b5abfea4b0e33e6619f1aafee2ff2c8ce7",
+    "viper/frames.py": "abb623a86aa8bfc718ad586bc422b203cb94cedca600bd78f7c7e33df914d619",
+    "viper/models.py": "490133be5742cf08beb4bc98079a7d29adf1397ce2f4397b7483f72ba375f33a",
+    "viper/rtp.py": "25fba9f73ce7f4b71fd3b5ade13437c5eca31db1547d66ebabd16c9e2fdda693",
+    "viper/rtsp.py": "b52a005231088ab4774dda62374a9b6a20b831c4c1d8c8f9ff0ad71163b2eab2",
+    "viper/session.py": "0f6fce1a7be649cff6c6e11895c043df9fdda3672541689c297a2386701f5113",
+    "viper/tasks.py": "7106f18bf2fdadaa538abaf9e0cd275b8a454b73644e73fcb3072788801fab3b",
+    "viper/web.py": "65da32565cae7265173c0f3733c819b1de432d1bc858afe67125e8aaee729c59"
+  }
+}
