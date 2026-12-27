@@ -5,8 +5,10 @@ the native ViP protocol on your own network, TCP port 64100. No cloud, no
 Comelit account, no polling.
 
 This maintained fork of [jfmlima/comelit-vip](https://github.com/jfmlima/comelit-vip)
-adds ring-bound video and 6741W compatibility improvements. The 0.2.0
-release candidate requires physical-panel validation before production use.
+adds ring-bound video and 6741W compatibility improvements. Version 0.2.0
+was verified in a controlled physical 6741W installation for video, ring
+handling, native monitor/app answering and explicit relay operation. Other
+installations must validate compatibility before use.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/jstruggler/comelit-vip/ci.yml?label=CI)](https://github.com/jstruggler/comelit-vip/actions/workflows/ci.yml)
@@ -204,8 +206,8 @@ active `ring_key`). The probe requires exactly one fresh matching entrance
 ring and recent inbound media. It can negotiate audio and transmit silence
 for at most 15 seconds, with a policy watchdog. This may claim a real incoming
 call: use only for controlled diagnostics, not routine automation. No
-microphone, audio playback or access command is provided. Physical audio
-negotiation has not yet been validated for this release candidate.
+microphone, audio playback or access command is provided. The optional probe's physical audio negotiation is not established; it is an
+experimental diagnostic, not a supported two-way audio or answering feature.
 
 ## Layout
 
