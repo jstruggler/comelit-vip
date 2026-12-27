@@ -198,9 +198,7 @@ class VideoCall:
             return
         async with self._control_lock:
             await self.conn.send(
-                _VIDEO_OFFER
-                + struct.pack("<H", self.video_handle)
-                + _video_settings(self.resolution, self.bitrate),
+                _VIDEO_OFFER + struct.pack("<H", self.video_handle) + _video_settings(self.resolution, self.bitrate),
                 FLAG_DATA,
             )
 
@@ -216,11 +214,7 @@ class VideoCall:
         if not 0 <= relay <= 0xFF:
             raise ValueError("relay must fit in one byte")
 
-        body = (
-            struct.pack(">H", OP_OPEN_DOOR)
-            + encode_logaddr(self.target)
-            + bytes((relay,))
-        )
+        body = struct.pack(">H", OP_OPEN_DOOR) + encode_logaddr(self.target) + bytes((relay,))
 
         async with self._control_lock:
             await self.conn.send(body, FLAG_DATA)

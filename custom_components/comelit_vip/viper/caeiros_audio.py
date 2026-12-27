@@ -5,16 +5,17 @@ Protocol reference: MaxRink/comelit-vip, commit 14e39f6c59a8d622d6212bcb0a7fe7d1
 does not fall back to an unconfirmed channel or initiate a new CTP connection.
 Not validated on the physical panel; staging only.
 """
+
 from __future__ import annotations
 
 import asyncio
 import secrets
 import struct
-from collections.abc import Callable, Awaitable
+from collections.abc import Awaitable, Callable
 
-from .ctp import FLAG_DATA, OP_SETUP_ACK, OP_RELEASE, encode_logaddr
-from .rtp import RtpPacket
+from .ctp import FLAG_DATA, OP_RELEASE, OP_SETUP_ACK, encode_logaddr
 from .errors import ViperError
+from .rtp import RtpPacket
 
 ANSWER = struct.pack(">H", OP_SETUP_ACK) + bytes(6)
 RELEASE = struct.pack(">HB", OP_RELEASE, 0)
@@ -28,12 +29,14 @@ AUDIO_MEDIUM = 0x18
 
 
 def audio_offer(handle: int) -> bytes:
+    """Encode the PCMA media offer for the given channel."""
     if not 0 < handle <= 0xFFFF:
         raise ValueError("invalid audio handle")
     return struct.pack(">HBB", MEDIA_REQUEST, AUDIO_MEDIUM, 2) + bytes(4) + struct.pack("<H", handle) + bytes(2)
 
 
 def peer_audio_handle(body: bytes) -> int | None:
+    """Extract the peer audio handle from a matching media request."""
     if len(body) < 10 or body[:4] != struct.pack(">HBB", MEDIA_REQUEST, AUDIO_MEDIUM, 2):
         return None
     h = struct.unpack_from("<H", body, 8)[0]
@@ -41,10 +44,12 @@ def peer_audio_handle(body: bytes) -> int | None:
 
 
 def voice_on(address: str) -> bytes:
+    """Encode the voice status request for this logical address."""
     return struct.pack(">H", VOICE_STATUS) + encode_logaddr(address) + b"\x01\x00"
 
 
 def rtp_frame(seq: int, ts: int, ssrc: int, payload: bytes, first: bool) -> bytes:
+    """Encode one RTP packet carrying exactly one PCMA frame."""
     if len(payload) != FRAME:
         raise ValueError("PCMA must be 160 samples")
     return struct.pack(">BBHII", 0x80, PCMA | (0x80 if first else 0), seq, ts, ssrc) + payload
@@ -57,9 +62,15 @@ class RingAudio:
     access-control actions, new calls, network listeners, recordings or retries.
     """
 
-    def __init__(self, conn, ring_key: str, rx_handle: int,
-                 alive: Callable[[], bool], deadline: float,
-                 send_media: Callable[[int, bytes], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        conn,
+        ring_key: str,
+        rx_handle: int,
+        alive: Callable[[], bool],
+        deadline: float,
+        send_media: Callable[[int, bytes], Awaitable[None]],
+    ) -> None:
         self.conn = conn
         self.ring_key = ring_key
         self.rx_handle = rx_handle
@@ -103,14 +114,14 @@ class RingAudio:
             await asyncio.wait_for(self.conn.send(body, flags), 2)
 
     def observe(self, packet) -> None:
+        """Track the peer confirmation, media handle and release."""
         if packet.opcode == OP_RELEASE or packet.is_fin:
             self.peer_ended = True
             self.invalidate("peer_release")
             return
         if self.state not in ("answering", "active") or not self._live():
             return
-        if (packet.opcode == OP_SETUP_ACK and self.answer_ack is not None
-                and packet.acknowledgement == self.answer_ack):
+        if packet.opcode == OP_SETUP_ACK and self.answer_ack is not None and packet.acknowledgement == self.answer_ack:
             self.owner = True
             self.confirmed.set()
         if self.answer_ack is not None and self.tx_handle is None:
@@ -124,8 +135,7 @@ class RingAudio:
         waiter = asyncio.create_task(event.wait())
         ended = asyncio.create_task(self.ended.wait())
         try:
-            done, _ = await asyncio.wait((waiter, ended), timeout=seconds,
-                                         return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((waiter, ended), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
             if waiter not in done or ended in done:
                 raise ViperError("audio negotiation not confirmed")
             self._check(self.ring_key)
@@ -135,6 +145,7 @@ class RingAudio:
             await asyncio.gather(waiter, ended, return_exceptions=True)
 
     async def answer(self, key: str) -> None:
+        """Attempt one explicit, ring-bound audio negotiation."""
         async with self.lock:
             self._check(key)
             if self.state != "ready" or self.answer_attempted:
@@ -180,6 +191,7 @@ class RingAudio:
         return True
 
     def push_mic(self, key: str, payload: bytes) -> bool:
+        """Buffer microphone data only for an active, owned, matching ring."""
         if self.probe_only:
             return False
         if key != self.ring_key or self.state != "active" or not self._live() or not self.owner:
@@ -203,7 +215,7 @@ class RingAudio:
                 if loop.time() >= self.deadline:
                     await self._finish("timeout", send_release=True)
                     return
-                until = max(until + .02, loop.time())
+                until = max(until + 0.02, loop.time())
                 await asyncio.sleep(max(0, until - loop.time()))
                 if self.state != "active" or not self._live():
                     break
@@ -222,7 +234,7 @@ class RingAudio:
                     # Do not keep incomplete stale audio across an underrun.
                     self.mic.clear()
                     payload = SILENCE
-                await asyncio.wait_for(self.send_media(handle, rtp_frame(seq, ts, ssrc, payload, first)), .25)
+                await asyncio.wait_for(self.send_media(handle, rtp_frame(seq, ts, ssrc, payload, first)), 0.25)
                 first = False
                 self.tx_packets += 1
                 seq = (seq + 1) & 0xFFFF
@@ -262,6 +274,7 @@ class RingAudio:
                 pass  # no retry, no second call
 
     async def hangup(self, key: str) -> None:
+        """Stop the matching audio session and release only if owned."""
         if key != self.ring_key:
             raise ViperError("wrong ring")
         async with self.lock:

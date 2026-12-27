@@ -17,8 +17,8 @@ import struct
 from collections.abc import Awaitable, Callable, Sequence
 
 from .call import VideoCall
-from .session import InboundVideoCall
 from .rtp import NAL_PPS, NAL_SPS, RtpPacket
+from .session import InboundVideoCall
 from .tasks import end_task
 
 _LOGGER = logging.getLogger(__name__)
@@ -421,7 +421,7 @@ class RtspRelay:
             self.log.debug("bad RTSP request from %s: %s", peer, err)
             with contextlib.suppress(Exception):
                 await self._reply(writer, err.code, err.reason, "0")
-        except (TimeoutError, asyncio.IncompleteReadError, ConnectionResetError, OSError, ValueError):
+        except TimeoutError, asyncio.IncompleteReadError, ConnectionResetError, OSError, ValueError:
             pass
         finally:
             self.log.debug("RTSP client gone: %s", peer)

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 import asyncio
+import contextlib
+import logging
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.core import HomeAssistant
@@ -32,8 +33,9 @@ async def async_setup_entry(
     only = len(hub.config.entrances) == 1
     entities = [ComelitVipCamera(hub, address, name, only=only) for name, address in hub.config.entrances]
     if hub.inbound_relay is not None:
-        entities.extend(ComelitVipCamera(hub, address, name, only=only, inbound_only=True)
-                        for name, address in hub.config.entrances)
+        entities.extend(
+            ComelitVipCamera(hub, address, name, only=only, inbound_only=True) for name, address in hub.config.entrances
+        )
     async_add_entities(entities)
 
 
@@ -63,8 +65,7 @@ class ComelitVipCamera(ComelitVipEntity, Camera):
         """Return the URL other consumers such as Frigate can pull."""
         if self.inbound_only:
             relay = self.hub.inbound_relay
-            return {"entrance": self.address, "caeiros_inbound_only": True,
-                    "viewers": relay.viewers if relay else 0}
+            return {"entrance": self.address, "caeiros_inbound_only": True, "viewers": relay.viewers if relay else 0}
         taken = self.hub.snapshots_at.get(self.address)
         return {
             "entrance": self.address,
@@ -75,20 +76,20 @@ class ComelitVipCamera(ComelitVipEntity, Camera):
 
     @property
     def available(self) -> bool:
+        """Return availability for the selected camera mode."""
         if self.inbound_only:
             return self.hub.available and self.hub.inbound_relay is not None
         return super().available
 
     async def _stop_inbound_stream(self, feed, stream) -> None:
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(feed.finished.wait(), 52.0)
-        except TimeoutError:
-            pass
         # Never stop the next ring's stream. This instance is ring-bound.
         stream.dynamic_stream_settings.preload_stream = False
         await stream.stop()
 
     async def async_create_stream(self):
+        """Create a stream, scoped to the current ring for inbound video."""
         if not self.inbound_only:
             return await super().async_create_stream()
         async with self._inbound_lock:

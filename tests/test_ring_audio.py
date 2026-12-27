@@ -30,6 +30,7 @@ class FakeConnection:
         self.live = True
         self.commands = []
         self.media = []
+        self.media_ready = asyncio.Event()
         self.audio = RingAudio(
             self,
             "test-ring",
@@ -54,6 +55,7 @@ class FakeConnection:
 
     async def send_media(self, handle, body):
         self.media.append((handle, body))
+        self.media_ready.set()
 
 
 class TestRingAudio(unittest.IsolatedAsyncioTestCase):
@@ -100,9 +102,7 @@ class TestRingAudio(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.audio.receive(packet))
         self.assertEqual(self.audio.rx_packets, 1)
         self.assertTrue(self.audio.rx.empty())
-        async with asyncio.timeout(1):
-            while not self.conn.media:
-                await asyncio.sleep(0.005)
+        await asyncio.wait_for(self.conn.media_ready.wait(), timeout=1)
         handle, raw = self.conn.media[0]
         self.assertEqual(handle, 14)
         self.assertEqual(parse_rtp_packet(raw).payload, SILENCE)

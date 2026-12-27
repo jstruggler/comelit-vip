@@ -33,7 +33,7 @@ from .viper import DeviceInfo, PanelConfig, RingEvent, VideoCall, ViperSession, 
 from .viper.ctp import TAG_ENTRANCE, TAG_FLOOR_CALL
 from .viper.models import Actuator, Door
 from .viper.rtsp import DEFAULT_HOST, EXPOSED_HOST, RtspRelay
-from .viper.session import ViperAuthError, ViperError, InboundVideoCall
+from .viper.session import InboundVideoCall, ViperAuthError, ViperError
 from .viper.tasks import end_task
 
 _LOGGER = logging.getLogger(__name__)
@@ -135,8 +135,11 @@ class ComelitVipHub:
             else:
                 self.relay = relay
                 inbound = RtspRelay(
-                    self._start_inbound_video, targets=entrances,
-                    host=DEFAULT_HOST, port=0, path="comelit_inbound",
+                    self._start_inbound_video,
+                    targets=entrances,
+                    host=DEFAULT_HOST,
+                    port=0,
+                    path="comelit_inbound",
                     logger=logging.getLogger(f"{__package__}.inbound_rtsp"),
                 )
                 try:
@@ -434,11 +437,7 @@ class ComelitVipHub:
         h264: bytes,
     ) -> None:
         """Convert and publish the first frame captured during an inbound ring."""
-
-        if (
-            not event.origin
-            or not self._is_entrance_call(event)
-        ):
+        if not event.origin or not self._is_entrance_call(event):
             return
 
         self.hass.async_create_task(
@@ -457,7 +456,6 @@ class ComelitVipHub:
         ring_at: datetime,
     ) -> None:
         """Decode one Annex-B H264 access-unit to the camera snapshot cache."""
-
         code, stdout, stderr = await self._run_ffmpeg_bytes(
             (
                 "-f",
@@ -478,26 +476,17 @@ class ComelitVipHub:
             timeout=10.0,
         )
 
-        if (
-            code != 0
-            or not stdout
-            or not stdout.startswith(b"\xff\xd8")
-        ):
+        if code != 0 or not stdout or not stdout.startswith(b"\xff\xd8"):
             _LOGGER.warning(
                 "first-frame H264 decode failed for %s: %s",
                 target,
-                stderr.decode(
-                    errors="replace"
-                ).strip(),
+                stderr.decode(errors="replace").strip(),
             )
             return
 
         # Não permitir que uma tarefa atrasada de um toque anterior
         # substitua a fotografia de um toque mais recente.
-        if (
-            self.last_ring is not None
-            and ring_at < self.last_ring
-        ):
+        if self.last_ring is not None and ring_at < self.last_ring:
             _LOGGER.debug(
                 "discarding stale first-frame for %s",
                 target,
@@ -570,15 +559,12 @@ class ComelitVipHub:
         target: Door | Actuator,
     ) -> None:
         """Fire a Door through Caeiros logic or an Actuator through 0x0020."""
-
         if isinstance(
             target,
             Actuator,
         ):
             if not self.available:
-                raise ViperError(
-                    "not connected to the intercom"
-                )
+                raise ViperError("not connected to the intercom")
 
             try:
                 await self.session.open_actuator(
@@ -588,9 +574,7 @@ class ComelitVipHub:
                 )
 
             except ValueError as err:
-                raise ViperError(
-                    str(err)
-                ) from err
+                raise ViperError(str(err)) from err
 
             return
 
@@ -612,11 +596,7 @@ class ComelitVipHub:
             # ligação provoca RELEASE cause 8 (busy).
             active_call = self.relay.active_call if self.relay is not None else None
 
-            if (
-                active_call is not None
-                and active_call.target == address
-                and active_call.conn is not None
-            ):
+            if active_call is not None and active_call.target == address and active_call.conn is not None:
                 _LOGGER.debug(
                     "opening %s relay %d through active video CTP connection",
                     address,
@@ -646,8 +626,12 @@ class ComelitVipHub:
             raise ViperError(str(err)) from err
 
     def inbound_feed(self, address: str):
-        feeds = [getattr(conn, "caeiros_video", None) for conn in self.session._connections.values()
-                 if not conn.failed and conn.event is not None and conn.event.origin == address]
+        """Return the newest unfinished inbound feed for this entrance."""
+        feeds = [
+            getattr(conn, "caeiros_video", None)
+            for conn in self.session._connections.values()
+            if not conn.failed and conn.event is not None and conn.event.origin == address
+        ]
         feeds = [feed for feed in feeds if feed is not None and not feed.ended]
         return max(feeds, key=lambda feed: feed.started, default=None)
 
@@ -762,7 +746,6 @@ class ComelitVipHub:
         timeout: float,
     ) -> tuple[int, bytes, bytes]:
         """Run ffmpeg with bytes on stdin and capture stdout/stderr."""
-
         binary = self._ffmpeg_binary()
 
         try:
@@ -788,9 +771,7 @@ class ComelitVipHub:
 
         try:
             async with asyncio.timeout(timeout):
-                stdout, stderr = await process.communicate(
-                    data
-                )
+                stdout, stderr = await process.communicate(data)
 
         except TimeoutError:
             _LOGGER.error(
@@ -850,7 +831,7 @@ class ComelitVipHub:
             from homeassistant.components.ffmpeg import get_ffmpeg_manager
 
             return get_ffmpeg_manager(self.hass).binary
-        except (ImportError, KeyError, ValueError):
+        except ImportError, KeyError, ValueError:
             _LOGGER.debug("the ffmpeg integration is not set up; falling back to ffmpeg on the path")
             return "ffmpeg"
 
