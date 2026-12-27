@@ -1,0 +1,23 @@
+audio_probe_status:
+  name: Audio probe status
+  description: Inspect the optional administrator-only diagnostic and the current eligible ring, if any.
+audio_probe_answer:
+  name: Start audio probe
+  description: Start a controlled, experimental silence-only diagnostic for the explicitly selected live ring. May claim the incoming call.
+  fields:
+    ring_key:
+      name: Ring key
+      description: Exact current eligible ring key returned by the audio probe status action.
+      required: true
+      selector:
+        text: {}
+audio_probe_hangup:
+  name: Stop audio probe
+  description: Stop the matching active diagnostic probe.
+  fields:
+    ring_key:
+      name: Ring key
+      description: Exact active probe ring key returned by the audio probe status action.
+      required: true
+      selector:
+        text: {}

@@ -6,7 +6,7 @@ The `main` branch tracks the approved baseline; use `develop` for integration an
 
 The development branch contains reusable changes for the 6741W: ring-bound inbound video, a local RTSP relay, access-command compatibility, and experimental G.711 A-law (PCMA) transport. It is not a full audio/intercom feature. An administrator-only diagnostic probe can be enabled by an explicit local YAML policy, but no service is registered by default. Keep site-specific policies, addresses and credentials outside the public source tree. No automatic answer is enabled.
 
-`docs/release-integrity-0.2.0.json` inventories the integration's Python and JSON source files (including translation data). The file is generated from the candidate sources; approve it from the reviewed committed revision, not from an untrusted local installation. A deployment verifier must compare exact hashes, reject missing or extra source files and symlinks, and retain the previous known-good profile for rollback. Images, caches and files outside the integration are not covered by this source inventory.
+`docs/release-integrity-0.2.0.json` inventories the integration's Python, JSON and YAML source files (including translations and service descriptions). The file is generated from the candidate sources; approve it from the reviewed committed revision, not from an untrusted local installation. A deployment verifier must compare exact hashes, reject missing or extra source files and symlinks, and retain the previous known-good profile for rollback. Images, caches and files outside the integration are not covered by this source inventory.
 
 ## Validation and release checklist
 

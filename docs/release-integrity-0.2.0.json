@@ -4,7 +4,8 @@
   "root": "custom_components/comelit_vip",
   "scope": [
     ".py",
-    ".json"
+    ".json",
+    ".yaml"
   ],
   "files": {
     "__init__.py": "f209649d5328730807de995de53825d9f04fa24b51b09dbd4cf4437872a4aa30",
@@ -19,6 +20,7 @@
     "hub.py": "48192999645d9920cdf278a8f501ed13cbb595fec06750ef3c467e5fc373ba3a",
     "icons.json": "096bf02f2e593cc48ad1d22d1cb9f7d6a11b33c69d58844772d0bde5b9b784d4",
     "manifest.json": "589fb0d4c03aff15f4503b5ee4852c8f53f55b3e438fe4f41cbd4c8285678997",
+    "services.yaml": "543a7768e29077605bf42f0f77083e1e7b3ea2664d5d9426a0f8e1bde51685b6",
     "strings.json": "04291b8f47d81f56ea2346e2c242eb55e8f676a329abcfc43df8d996f4528686",
     "translations/en.json": "04291b8f47d81f56ea2346e2c242eb55e8f676a329abcfc43df8d996f4528686",
     "translations/it.json": "b9887564188adf0a54a2346c88a67c481f2d9fca979d0287a98c7483d194f0ab",
